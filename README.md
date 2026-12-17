@@ -24,6 +24,7 @@ More phones and computers pair the same way, each with each.
 
 - `/runlight-pair CODE [name]` pairs this computer with a phone; on its own it tells whether the computer is paired.
 - `/runlight-phones` lists the phones this computer reports to; `/runlight-phones remove NUMBER` unpairs one.
+- `/runlight-log on` keeps the last 50 reports to the server (event, the start of the session id, delivered, retried or lost); `/runlight-log` shows them, `/runlight-log off` clears them.
 
 ## What leaves your computer
 
@@ -40,6 +41,10 @@ Claude Code updates the plugin when it refreshes the marketplace; to update by h
 ## Availability
 
 Runlight relies on a server its author runs; it may stop working at any time.
+
+## Contact
+
+runlight@michalszustak.pl
 
 ## License
 
