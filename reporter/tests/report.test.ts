@@ -287,3 +287,19 @@ test('a report the server does not answer in time is tried once more, given long
   await settle()
   expect(sent.map(x => [x.body?.event, x.timeoutMs])).toEqual([['prompt', 5000], ['prompt', 10000]])
 })
+
+test('/runlight-log keeps the last reports only once turned on, with no session content', async ($, on) => {
+  const { store } = engine(on, 'rld_test', 204, 0, {}, 1)
+  const prompt = { session_id: 's-12345678-abc', cwd: 'Z:\\w\\p', transcript_path: '', prompt: 'SECRET PROMPT' }
+  await $.classic.UserPromptSubmit(prompt as never)
+  await settle()
+  expect(store.get('log')).toBe(undefined)
+  expect((await $.command.run({ command: 'runlight-log', args: 'on' } as never))?.text).toContain('on')
+  await $.classic.UserPromptSubmit(prompt as never)
+  await settle()
+  const shown = (await $.command.run({ command: 'runlight-log', args: '' } as never))?.text ?? ''
+  expect(shown).toContain('prompt s-123456: 204')
+  expect(shown.includes('SECRET')).toBe(false)
+  await $.command.run({ command: 'runlight-log', args: 'off' } as never)
+  expect(store.get('log')).toBe(undefined)
+})

@@ -6,6 +6,10 @@ const TOKEN_KEY = 'deviceToken'
 const REPORT_TIMEOUT_MS = 5000
 const RETRY_TIMEOUT_MS = 10_000
 const RETRY_AFTER_MS = 2000
+// /runlight-log: off until turned on; the last reports, each its event, its session id's start and the result.
+const LOG_ON_KEY = 'logOn'
+const LOG_KEY = 'log'
+const LOG_LINES = 50
 const PAIR_TIMEOUT_MS = 10_000
 // The app greys out a session with no sign of life for 25 minutes (docs/app.md): two missed beats and a margin.
 const ALIVE_EVERY_MS = 10 * 60 * 1000
@@ -93,7 +97,8 @@ function send($: EngineInterface, body: Report): Promise<void> {
 async function report($: EngineInterface, body: Report): Promise<void> {
   try {
     const current = await deviceToken($)
-    if (!current) return
+    if (!current) return await note($, body, 'not paired, not sent')
+    let lost = 'no answer'
     for (const [attempt, timeoutMs] of [REPORT_TIMEOUT_MS, RETRY_TIMEOUT_MS].entries()) {
       if (attempt > 0) await $.clock.sleep(RETRY_AFTER_MS)
       const response = await $.http
@@ -104,16 +109,43 @@ async function report($: EngineInterface, body: Report): Promise<void> {
           timeoutMs,
         })
         .catch(() => undefined)
-      if (!response || response.status >= 500) continue
+      if (!response || response.status >= 500) {
+        lost = response ? String(response.status) : 'no answer'
+        continue
+      }
       if (response.status === 401 && (await deviceToken($)) === current) {
         await forget($, current)
         $.ui.toast('Runlight: this computer is no longer paired; pair it again with /runlight-pair.')
       }
-      return
+      return await note($, body, `${response.status}${attempt > 0 ? ' after a retry' : ''}`)
     }
+    await note($, body, `lost (${lost}, twice)`)
   } catch {
     // The phone misses one update; the session goes on.
   }
+}
+
+async function note($: EngineInterface, body: Report, result: string): Promise<void> {
+  if ((await $.store.get(LOG_ON_KEY)) !== true) return
+  const kept = await $.store.get(LOG_KEY)
+  const lines = Array.isArray(kept) ? kept.filter((line): line is string => typeof line === 'string') : []
+  const line = `${new Date().toISOString()} ${body.event} ${body.sessionId.slice(0, 8)}: ${result}`
+  await $.store.set(LOG_KEY, [...lines, line].slice(-LOG_LINES))
+}
+
+async function log($: EngineInterface, args: string): Promise<string> {
+  const word = args.trim().toLowerCase()
+  if (word === 'on' || word === 'off') {
+    await $.store.set(LOG_ON_KEY, word === 'on')
+    if (word === 'off') await $.store.delete(LOG_KEY)
+    return word === 'on' ? 'Runlight log on: /runlight-log shows the last reports.' : 'Runlight log off and cleared.'
+  }
+  if ((await $.store.get(LOG_ON_KEY)) !== true) {
+    return 'Runlight log is off. /runlight-log on keeps the last 50 reports (event, session id start, result; never session content).'
+  }
+  const kept = await $.store.get(LOG_KEY)
+  const lines = Array.isArray(kept) ? kept.filter((line): line is string => typeof line === 'string') : []
+  return lines.length ? ['Last reports, newest last (204: delivered):', ...lines].join('\n') : 'Runlight log on; nothing reported since.'
 }
 
 function taskChange(toolName: string, toolInput: unknown, toolResponse: unknown): TaskChange | undefined {
@@ -219,6 +251,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'runlight-pair', description: 'Pair this computer with a phone in the Runlight app' })
     await $.command.register({ name: 'runlight-phones', description: 'List the phones this computer reports to, or unpair one' })
+    await $.command.register({ name: 'runlight-log', description: 'Show the last reports to the Runlight server; "on" or "off" to keep them' })
     // A heartbeat while the session is open: a computer asleep or off stops it, and the phone says "no data".
     $.clock.every(ALIVE_EVERY_MS, () => {
       $.session.id().then(sessionId => send($, { sessionId, event: 'alive' }), () => {})
@@ -228,6 +261,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'runlight-pair' }, async ($, e) => ({ text: await pair($, e.args) }))
   on('command.run', { command: 'runlight-phones' }, async ($, e) => ({ text: await phones($, e.args) }))
+  on('command.run', { command: 'runlight-log' }, async ($, e) => ({ text: await log($, e.args) }))
 
   on('classic.SessionStart', async ($, e, next) => {
     await send($, { sessionId: e.session_id, event: 'start', title: await titleOf($, e), project: folderName(e.cwd) })
