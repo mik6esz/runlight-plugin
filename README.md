@@ -32,3 +32,15 @@ Only this: a random session id, the session's state, its title, the name of its 
 ## Requirements
 
 A recent Claude Code with plugin hooks modules (the desktop app or the CLI), and the Runlight app on an Android phone (8.0 or later).
+
+## Updates
+
+Claude Code updates the plugin when it refreshes the marketplace; to update by hand: `/plugin marketplace update runlight`, then restart Claude Code.
+
+## Availability
+
+Runlight relies on a server its author runs; it may stop working at any time.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
