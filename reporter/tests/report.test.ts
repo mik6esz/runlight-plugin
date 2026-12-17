@@ -2,8 +2,13 @@ import { expect, test, type TestBody } from 'claude-code/testing'
 
 type Engine = Parameters<TestBody>[0]
 type On = Parameters<TestBody>[1]
-type Sent = { url: string; method: string; body: Record<string, unknown> | undefined; auth: string | undefined }
+type Sent = { url: string; method: string; body: Record<string, unknown> | undefined; auth: string | undefined; timeoutMs?: number }
 type Reply = { status: number; text: string }
+
+// Reports leave through a queue the hooks do not wait for: let it run out before looking.
+const settle = async () => {
+  for (let i = 0; i < 500; i++) await Promise.resolve()
+}
 
 const ALLOWED = new Set(['sessionId', 'event', 'title', 'project', 'task', 'asks'])
 const ALLOWED_TASK = new Set(['id', 'subject', 'activeForm', 'status'])
@@ -11,7 +16,8 @@ const SECRETS = ['SECRET PROMPT', 'SECRET DESCRIPTION', 'SECRET REPLY', 'SECRET 
 
 // Nothing sits beneath the plugin: these hooks stand for the engine (its store, network and classic events).
 // `replies` answers a "METHOD /path" the server would; anything else gets `status`.
-function engine(on: On, stored: string | undefined, status = 204, beats = 0, replies: Record<string, Reply> = {}) {
+// The first `fails` requests get no answer in time.
+function engine(on: On, stored: string | undefined, status = 204, beats = 0, replies: Record<string, Reply> = {}, fails = 0) {
   const sent: Sent[] = []
   const periods: number[] = []
   const store = new Map<string, unknown>(stored ? [['deviceToken', stored]] : [])
@@ -33,6 +39,8 @@ function engine(on: On, stored: string | undefined, status = 204, beats = 0, rep
     return { value: { isDeleted: true, version: 2 } }
   })
   on('ui.toast', () => ({ value: undefined }))
+  on('session.waitUntil', () => ({ value: undefined }))
+  on('clock.sleep', () => ({ value: undefined }))
   on('env.get', (_, e) => ({ value: e.name === 'COMPUTERNAME' ? 'HOME-PC' : undefined }))
   // The heartbeat's interval: the first `beats` periods pass at once, the next is refused, which ends it.
   on('clock.every', (_, e) => {
@@ -44,7 +52,8 @@ function engine(on: On, stored: string | undefined, status = 204, beats = 0, rep
     const headers = (e.init?.headers ?? {}) as Record<string, string>
     const body = typeof e.init?.body === 'string' ? JSON.parse(e.init.body) : undefined
     const method = e.init?.method ?? 'GET'
-    sent.push({ url: e.url, method, body, auth: headers.authorization })
+    sent.push({ url: e.url, method, body, auth: headers.authorization, timeoutMs: e.init?.timeoutMs })
+    if (sent.length <= fails) throw new Error('timed out')
     const reply = replies[`${method} ${e.url.replace('https://runlight.vercel.app', '')}`]
     if (reply) return { value: { status: reply.status, ok: reply.status < 300, headers: {}, text: reply.text } }
     const text = e.url.endsWith('/api/pair/claim') ? JSON.stringify({ deviceToken: 'rld_new' }) : ''
@@ -88,6 +97,7 @@ test('a paired computer reports each event with the contract fields only', async
   const { sent } = engine(on, 'rld_test')
   await runSession($)
 
+  await settle()
   expect(sent.map(s => s.body?.event)).toEqual(['start', 'prompt', 'task', 'task', 'permission', 'stop', 'end'])
   for (const { url, body, auth } of sent) {
     expect(url).toBe('https://runlight.vercel.app/api/events')
@@ -99,6 +109,7 @@ test('a paired computer reports each event with the contract fields only', async
   const everything = JSON.stringify(sent)
   for (const secret of SECRETS) expect(everything.includes(secret)).toBe(false)
 
+  await settle()
   expect(sent[0]?.body).toEqual({ sessionId: 's-1', event: 'start', title: 'Fix the login', project: 'my-project' })
   expect(sent[2]?.body?.task).toEqual({ id: '1', subject: 'Write tests', activeForm: 'Writing tests' })
   expect(sent[3]?.body?.task).toEqual({ id: '1', status: 'completed' })
@@ -107,6 +118,7 @@ test('a paired computer reports each event with the contract fields only', async
 test('an unpaired computer sends nothing', async ($, on) => {
   const { sent } = engine(on, undefined)
   await runSession($)
+  await settle()
   expect(sent).toEqual([])
 })
 
@@ -117,6 +129,7 @@ test('pairing stores the token the server returns', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
   const result = await command($, 'runlight-pair', ' k7q-f2m ')
+  await settle()
   expect(result.text).toBe('Paired: this computer now reports its sessions to Runlight.')
   expect(sent[0]?.url).toBe('https://runlight.vercel.app/api/pair/claim')
   expect(sent[0]?.body).toEqual({ code: 'k7q-f2m', name: 'HOME-PC' })
@@ -132,6 +145,7 @@ test('a paired computer pairing again sends its token and the typed name, and ke
     'POST /api/pair/claim': { status: 200, text: JSON.stringify({ deviceToken: 'rld_old' }) },
   })
   const result = await command($, 'runlight-pair', 'K7Q F2M  Work laptop ')
+  await settle()
   expect(sent[0]?.auth).toBe('Bearer rld_old')
   expect(sent[0]?.body).toEqual({ code: 'K7Q F2M', name: 'Work laptop' })
   expect(result.text).toBe('Paired: this computer now reports to that phone as well; /runlight-phones lists them all.')
@@ -144,9 +158,11 @@ test('/runlight-phones lists the phones and unpairs the one named by its number'
     { id: 'bbb', name: 'Galaxy Z Fold8', pairedAt: new Date(2026, 11, 17, 21, 40).getTime() },
   ]
   const { sent, store } = engine(on, 'rld_pc', 204, 0, { 'GET /api/phones': { status: 200, text: JSON.stringify({ phones: list }) } })
+  await settle()
   expect((await command($, 'runlight-phones', '')).text).toBe(
     'Phones this computer reports to:\n1. Galaxy S23+, paired 2026-12-17 09:05\n2. Galaxy Z Fold8, paired 2026-12-17 21:40\nUnpair one with /runlight-phones remove NUMBER.',
   )
+  await settle()
   expect((await command($, 'runlight-phones', 'remove 3')).text).toBe('There is no phone 3; /runlight-phones lists them.')
   expect((await command($, 'runlight-phones', 'remove 2')).text).toBe('Unpaired Galaxy Z Fold8.')
   expect(sent.at(-1)).toMatchObject({ method: 'DELETE', url: 'https://runlight.vercel.app/api/phones?id=bbb', auth: 'Bearer rld_pc' })
@@ -156,24 +172,29 @@ test('/runlight-phones lists the phones and unpairs the one named by its number'
 test('unpairing the last phone, or a token the server no longer knows, leaves the computer unpaired', async ($, on) => {
   const one = [{ id: 'aaa', name: 'Galaxy S23+', pairedAt: 0 }]
   const { store } = engine(on, 'rld_pc', 204, 0, { 'GET /api/phones': { status: 200, text: JSON.stringify({ phones: one }) } })
+  await settle()
   expect((await command($, 'runlight-phones', 'remove 1')).text).toBe(
     'Unpaired Galaxy S23+. It was the last phone, so this computer is no longer paired.',
   )
+  await settle()
   expect(store.has('deviceToken')).toBe(false)
   expect((await command($, 'runlight-phones', '')).text).toBe('Not paired: in the Runlight app tap Pair, then type /runlight-pair CODE.')
 })
 
 test('a computer whose token was revoked learns it from /runlight-phones', async ($, on) => {
   const { store } = engine(on, 'rld_gone', 401)
+  await settle()
   expect((await command($, 'runlight-phones', '')).text).toBe(
     'This computer is no longer paired. Not paired: in the Runlight app tap Pair, then type /runlight-pair CODE.',
   )
+  await settle()
   expect(store.has('deviceToken')).toBe(false)
 })
 
 test('a revoked token is forgotten', async ($, on) => {
   const { store } = engine(on, 'rld_old', 401)
   await $.classic.Stop({ session_id: 's-1', cwd: '/', transcript_path: '/t', stop_hook_active: false })
+  await settle()
   expect(store.has('deviceToken')).toBe(false)
 })
 
@@ -186,6 +207,7 @@ test('a question or a plan to approve reports "question", its answer "prompt", a
     await $.classic.PostToolUse({ ...base, tool_name, tool_use_id: 'q', tool_input, tool_response: { answers: 'SECRET ANSWER' } })
   }
   await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await settle()
   expect(sent.map(x => x.body?.event)).toEqual(['question', 'prompt', 'question', 'prompt'])
   const everything = JSON.stringify(sent)
   for (const secret of ['SECRET QUESTION', 'SECRET PLAN', 'SECRET ANSWER']) expect(everything.includes(secret)).toBe(false)
@@ -198,6 +220,7 @@ test('an open session sends a heartbeat with its id alone, every ten minutes', a
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   // The beats run off the start hook: let their promise chains settle.
   for (let i = 0; i < 200; i++) await Promise.resolve()
+  await settle()
   expect(periods[0]).toBe(600_000)
   expect(sent.map(x => x.body)).toEqual([{ sessionId: 's-1', event: 'alive' }])
 })
@@ -209,10 +232,12 @@ test('a turn ending on a wrap-up card that asks reports "question" at its end, w
   await $.classic.Stop({ ...base, stop_hook_active: false, last_assistant_message: 'Done.' })
   await $.tool.call({ tool: 'mcp__ccd_turn__wrap_up', recap: 'SECRET RECAP' } as never)
   await $.classic.Stop({ ...base, stop_hook_active: false, last_assistant_message: 'Done.' })
+  await settle()
   expect(sent.map(x => x.body)).toEqual([
     { sessionId: 's-1', event: 'question', project: 'p' },
     { sessionId: 's-1', event: 'stop', project: 'p' },
   ])
+  await settle()
   expect(JSON.stringify(sent).includes('SECRET')).toBe(false)
 })
 
@@ -228,6 +253,7 @@ test('with no title from the hook, the transcript\'s latest title is sent, the u
   await $.classic.UserPromptSubmit({ ...base, transcript_path: 'C:\\ai.jsonl', prompt: 'SECRET PROMPT' })
   await $.classic.UserPromptSubmit({ ...base, transcript_path: 'C:\\both.jsonl', prompt: 'x' })
   await $.classic.UserPromptSubmit({ ...base, transcript_path: 'C:\\both.jsonl', prompt: 'x', session_title: 'Given' })
+  await settle()
   expect(sent.map(x => x.body?.title)).toEqual(['HA "home"', 'Mine', 'Given'])
   expect(JSON.stringify(sent).includes('SECRET')).toBe(false)
 })
@@ -237,6 +263,7 @@ test('a reply ending on a question sends only asks: true with the turn end', asy
   const base = { session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: 'C:\\t.jsonl' }
   await $.classic.Stop({ ...base, stop_hook_active: false, last_assistant_message: 'SECRET work done.\n\n**Shall I push the SECRET commits?**\n' })
   await $.classic.Stop({ ...base, stop_hook_active: false, last_assistant_message: 'Is it? SECRET Done.' })
+  await settle()
   expect(sent.map(x => x.body)).toEqual([
     { sessionId: 's-1', event: 'stop', project: 'p', asks: true },
     { sessionId: 's-1', event: 'stop', project: 'p' },
@@ -249,6 +276,14 @@ test('a turn that ends with background work still running reports "background", 
   const running = [{ id: 'b1', type: 'shell', status: 'running', description: 'SECRET DESCRIPTION', command: 'SECRET COMMAND' }]
   await $.classic.Stop({ ...base, stop_hook_active: false, last_assistant_message: 'Waiting.', background_tasks: running } as never)
   await $.classic.Stop({ ...base, stop_hook_active: false, last_assistant_message: 'Done.', background_tasks: [] } as never)
+  await settle()
   expect(sent.map(x => x.body?.event)).toEqual(['background', 'stop'])
   expect(JSON.stringify(sent).includes('SECRET')).toBe(false)
+})
+
+test('a report the server does not answer in time is tried once more, given longer', async ($, on) => {
+  const { sent } = engine(on, 'rld_test', 204, 0, {}, 1)
+  await $.classic.UserPromptSubmit({ session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: '', prompt: 'x' } as never)
+  await settle()
+  expect(sent.map(x => [x.body?.event, x.timeoutMs])).toEqual([['prompt', 5000], ['prompt', 10000]])
 })

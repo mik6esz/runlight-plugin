@@ -2,7 +2,10 @@ import type { EngineInterface, Register } from 'claude-code'
 
 const SERVER = 'https://runlight.vercel.app'
 const TOKEN_KEY = 'deviceToken'
-const REPORT_TIMEOUT_MS = 3000
+// A server waking up after a quiet spell may miss the first deadline: one more try, given longer.
+const REPORT_TIMEOUT_MS = 5000
+const RETRY_TIMEOUT_MS = 10_000
+const RETRY_AFTER_MS = 2000
 const PAIR_TIMEOUT_MS = 10_000
 // The app greys out a session with no sign of life for 25 minutes (docs/app.md): two missed beats and a margin.
 const ALIVE_EVERY_MS = 10 * 60 * 1000
@@ -77,19 +80,36 @@ async function deviceToken($: EngineInterface): Promise<string | undefined> {
   return typeof stored === 'string' ? stored : undefined
 }
 
+// Events go out one after another, in the order they happened, without holding the session up: a hook queues its event and goes on.
+let outbox: Promise<void> = Promise.resolve()
+
+function send($: EngineInterface, body: Report): Promise<void> {
+  outbox = outbox.then(() => report($, body))
+  // A headless run (claude -p) waits for the queue before it exits; an interactive one is never held.
+  $.session.waitUntil(outbox, { label: 'runlight report' })
+  return Promise.resolve()
+}
+
 async function report($: EngineInterface, body: Report): Promise<void> {
   try {
     const current = await deviceToken($)
     if (!current) return
-    const response = await $.http.fetch(`${SERVER}/api/events`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${current}`, 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-      timeoutMs: REPORT_TIMEOUT_MS,
-    })
-    if (response.status === 401 && (await deviceToken($)) === current) {
-      await forget($, current)
-      $.ui.toast('Runlight: this computer is no longer paired; pair it again with /runlight-pair.')
+    for (const [attempt, timeoutMs] of [REPORT_TIMEOUT_MS, RETRY_TIMEOUT_MS].entries()) {
+      if (attempt > 0) await $.clock.sleep(RETRY_AFTER_MS)
+      const response = await $.http
+        .fetch(`${SERVER}/api/events`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${current}`, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+          timeoutMs,
+        })
+        .catch(() => undefined)
+      if (!response || response.status >= 500) continue
+      if (response.status === 401 && (await deviceToken($)) === current) {
+        await forget($, current)
+        $.ui.toast('Runlight: this computer is no longer paired; pair it again with /runlight-pair.')
+      }
+      return
     }
   } catch {
     // The phone misses one update; the session goes on.
@@ -201,7 +221,7 @@ export const register: Register = on => {
     await $.command.register({ name: 'runlight-phones', description: 'List the phones this computer reports to, or unpair one' })
     // A heartbeat while the session is open: a computer asleep or off stops it, and the phone says "no data".
     $.clock.every(ALIVE_EVERY_MS, () => {
-      $.session.id().then(sessionId => report($, { sessionId, event: 'alive' }), () => {})
+      $.session.id().then(sessionId => send($, { sessionId, event: 'alive' }), () => {})
     })
     return next(e)
   })
@@ -210,20 +230,20 @@ export const register: Register = on => {
   on('command.run', { command: 'runlight-phones' }, async ($, e) => ({ text: await phones($, e.args) }))
 
   on('classic.SessionStart', async ($, e, next) => {
-    await report($, { sessionId: e.session_id, event: 'start', title: await titleOf($, e), project: folderName(e.cwd) })
+    await send($, { sessionId: e.session_id, event: 'start', title: await titleOf($, e), project: folderName(e.cwd) })
     return next(e)
   })
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
     turnEndsAsking = false
-    await report($, { sessionId: e.session_id, event: 'prompt', title: await titleOf($, e), project: folderName(e.cwd) })
+    await send($, { sessionId: e.session_id, event: 'prompt', title: await titleOf($, e), project: folderName(e.cwd) })
     return next(e)
   })
 
   // A question for the user (options to pick) or a plan to approve: the session waits for an answer.
   // PreToolUse's e is the tool call's envelope (tool, tool_use_id, arguments): no session fields, so ask the session.
   on('classic.PreToolUse', async ($, e, next) => {
-    if (QUESTION_TOOLS.has(e.tool)) await report($, { sessionId: await $.session.id(), event: 'question' })
+    if (QUESTION_TOOLS.has(e.tool)) await send($, { sessionId: await $.session.id(), event: 'question' })
     // Only whether the card asks is kept, never the question or the recap.
     const ask = (e as { ask?: unknown }).ask
     if (e.tool === WRAP_UP_TOOL && typeof ask === 'string' && ask.trim()) turnEndsAsking = true
@@ -232,15 +252,15 @@ export const register: Register = on => {
 
   on('classic.PostToolUse', async ($, e, next) => {
     // Answered: back to work (the server's "prompt" means working).
-    if (QUESTION_TOOLS.has(e.tool_name)) await report($, { sessionId: e.session_id, event: 'prompt', project: folderName(e.cwd) })
+    if (QUESTION_TOOLS.has(e.tool_name)) await send($, { sessionId: e.session_id, event: 'prompt', project: folderName(e.cwd) })
     const task = taskChange(e.tool_name, e.tool_input, e.tool_response)
-    if (task) await report($, { sessionId: e.session_id, event: 'task', project: folderName(e.cwd), task })
+    if (task) await send($, { sessionId: e.session_id, event: 'task', project: folderName(e.cwd), task })
     return next(e)
   })
 
   on('classic.Notification', async ($, e, next) => {
     if (e.notification_type === 'permission_prompt') {
-      await report($, { sessionId: e.session_id, event: 'permission', project: folderName(e.cwd) })
+      await send($, { sessionId: e.session_id, event: 'permission', project: folderName(e.cwd) })
     }
     return next(e)
   })
@@ -249,23 +269,25 @@ export const register: Register = on => {
     if (turnEndsAsking) {
       // A card with a question and buttons: a question, as sure as AskUserQuestion's.
       turnEndsAsking = false
-      await report($, { sessionId: e.session_id, event: 'question', project: folderName(e.cwd) })
+      await send($, { sessionId: e.session_id, event: 'question', project: folderName(e.cwd) })
       return next(e)
     }
     // The turn ended while work it started still runs in the background: the session is not waiting for the user yet.
     // Only that some runs goes out, never what (the tasks' descriptions and commands stay here).
     if ((e.background_tasks?.length ?? 0) > 0) {
-      await report($, { sessionId: e.session_id, event: 'background', project: folderName(e.cwd) })
+      await send($, { sessionId: e.session_id, event: 'background', project: folderName(e.cwd) })
       return next(e)
     }
     // Only whether the reply ends on a question goes out, never the reply: the app treats it as a question if asked to.
     const asks = endsOnQuestion(e.last_assistant_message) ? { asks: true as const } : {}
-    await report($, { sessionId: e.session_id, event: 'stop', project: folderName(e.cwd), ...asks })
+    await send($, { sessionId: e.session_id, event: 'stop', project: folderName(e.cwd), ...asks })
     return next(e)
   })
 
   on('classic.SessionEnd', async ($, e, next) => {
-    await report($, { sessionId: e.session_id, event: 'end' })
+    await send($, { sessionId: e.session_id, event: 'end' })
+    // The session is closing: let the queue out first.
+    await outbox
     return next(e)
   })
 }
