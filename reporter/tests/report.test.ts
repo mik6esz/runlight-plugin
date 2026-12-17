@@ -242,3 +242,13 @@ test('a reply ending on a question sends only asks: true with the turn end', asy
     { sessionId: 's-1', event: 'stop', project: 'p' },
   ])
 })
+
+test('a turn that ends with background work still running reports "background", and nothing of the work', async ($, on) => {
+  const { sent } = engine(on, 'rld_test')
+  const base = { session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: 'C:\\t.jsonl' }
+  const running = [{ id: 'b1', type: 'shell', status: 'running', description: 'SECRET DESCRIPTION', command: 'SECRET COMMAND' }]
+  await $.classic.Stop({ ...base, stop_hook_active: false, last_assistant_message: 'Waiting.', background_tasks: running } as never)
+  await $.classic.Stop({ ...base, stop_hook_active: false, last_assistant_message: 'Done.', background_tasks: [] } as never)
+  expect(sent.map(x => x.body?.event)).toEqual(['background', 'stop'])
+  expect(JSON.stringify(sent).includes('SECRET')).toBe(false)
+})

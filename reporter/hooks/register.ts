@@ -15,7 +15,7 @@ type TaskChange = { id: string; subject?: string; activeForm?: string; status?: 
 // Exactly the fields the server accepts (server/lib/session.ts): never prompts, code, tool input or output.
 type Report = {
   sessionId: string
-  event: 'start' | 'prompt' | 'task' | 'permission' | 'question' | 'stop' | 'end' | 'alive'
+  event: 'start' | 'prompt' | 'task' | 'permission' | 'question' | 'stop' | 'background' | 'end' | 'alive'
   asks?: true
   title?: string
   project?: string
@@ -250,6 +250,12 @@ export const register: Register = on => {
       // A card with a question and buttons: a question, as sure as AskUserQuestion's.
       turnEndsAsking = false
       await report($, { sessionId: e.session_id, event: 'question', project: folderName(e.cwd) })
+      return next(e)
+    }
+    // The turn ended while work it started still runs in the background: the session is not waiting for the user yet.
+    // Only that some runs goes out, never what (the tasks' descriptions and commands stay here).
+    if ((e.background_tasks?.length ?? 0) > 0) {
+      await report($, { sessionId: e.session_id, event: 'background', project: folderName(e.cwd) })
       return next(e)
     }
     // Only whether the reply ends on a question goes out, never the reply: the app treats it as a question if asked to.
