@@ -1,0 +1,11 @@
+{
+  "name": "runlight",
+  "owner": { "name": "MS Creations" },
+  "plugins": [
+    {
+      "name": "runlight",
+      "source": "./reporter",
+      "description": "Reports your Claude Code sessions' progress to the Runlight Android app"
+    }
+  ]
+}
