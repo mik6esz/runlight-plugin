@@ -10,7 +10,7 @@ const settle = async () => {
   for (let i = 0; i < 500; i++) await Promise.resolve()
 }
 
-const ALLOWED = new Set(['sessionId', 'event', 'title', 'project', 'task', 'asks'])
+const ALLOWED = new Set(['sessionId', 'event', 'title', 'project', 'task', 'asks', 'version'])
 const ALLOWED_TASK = new Set(['id', 'subject', 'activeForm', 'status'])
 const SECRETS = ['SECRET PROMPT', 'SECRET DESCRIPTION', 'SECRET REPLY', 'SECRET OUTPUT']
 
@@ -110,7 +110,7 @@ test('a paired computer reports each event with the contract fields only', async
   for (const secret of SECRETS) expect(everything.includes(secret)).toBe(false)
 
   await settle()
-  expect(sent[0]?.body).toEqual({ sessionId: 's-1', event: 'start', title: 'Fix the login', project: 'my-project' })
+  expect(sent[0]?.body).toEqual({ sessionId: 's-1', event: 'start', title: 'Fix the login', project: 'my-project', version: '0.7.0' })
   expect(sent[2]?.body?.task).toEqual({ id: '1', subject: 'Write tests', activeForm: 'Writing tests' })
   expect(sent[3]?.body?.task).toEqual({ id: '1', status: 'completed' })
 })
@@ -132,7 +132,7 @@ test('pairing stores the token the server returns', async ($, on) => {
   await settle()
   expect(result.text).toBe('Paired: this computer now reports its sessions to Runlight.')
   expect(sent[0]?.url).toBe('https://runlight.vercel.app/api/pair/claim')
-  expect(sent[0]?.body).toEqual({ code: 'k7q-f2m', name: 'HOME-PC' })
+  expect(sent[0]?.body).toEqual({ code: 'k7q-f2m', name: 'HOME-PC', source: 'claude', version: '0.7.0' })
   expect(sent[0]?.auth).toBe(undefined)
   expect(store.get('deviceToken')).toBe('rld_new')
 })
@@ -147,7 +147,7 @@ test('a paired computer pairing again sends its token and the typed name, and ke
   const result = await command($, 'runlight-pair', 'K7Q F2M  Work laptop ')
   await settle()
   expect(sent[0]?.auth).toBe('Bearer rld_old')
-  expect(sent[0]?.body).toEqual({ code: 'K7Q F2M', name: 'Work laptop' })
+  expect(sent[0]?.body).toEqual({ code: 'K7Q F2M', name: 'Work laptop', source: 'claude', version: '0.7.0' })
   expect(result.text).toBe('Paired: this computer now reports to that phone as well; /runlight-phones lists them all.')
   expect(store.get('deviceToken')).toBe('rld_old')
 })

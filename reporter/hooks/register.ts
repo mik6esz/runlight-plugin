@@ -1,6 +1,8 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 const SERVER = 'https://runlight.vercel.app'
+/** This plugin's version (.claude-plugin/plugin.json): sent at pairing and at each session's start, so the app can tell an old one. */
+const VERSION = '0.7.0'
 const TOKEN_KEY = 'deviceToken'
 // A server waking up after a quiet spell may miss the first deadline: one more try, given longer.
 const REPORT_TIMEOUT_MS = 5000
@@ -27,6 +29,8 @@ type Report = {
   title?: string
   project?: string
   task?: TaskChange
+  /** Only on a session's start. */
+  version?: string
 }
 
 const cut = (value: unknown, max: number): string | undefined =>
@@ -184,7 +188,7 @@ async function pair($: EngineInterface, args: string): Promise<string> {
     const response = await $.http.fetch(`${SERVER}/api/pair/claim`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...(current ? { authorization: `Bearer ${current}` } : {}) },
-      body: JSON.stringify({ code, name: await computerName($, name) }),
+      body: JSON.stringify({ code, name: await computerName($, name), source: 'claude', version: VERSION }),
       timeoutMs: PAIR_TIMEOUT_MS,
     })
     if (response.status === 404) return 'That code is wrong or has expired; ask the app for a new one.'
@@ -264,7 +268,7 @@ export const register: Register = on => {
   on('command.run', { command: 'runlight-log' }, async ($, e) => ({ text: await log($, e.args) }))
 
   on('classic.SessionStart', async ($, e, next) => {
-    await send($, { sessionId: e.session_id, event: 'start', title: await titleOf($, e), project: folderName(e.cwd) })
+    await send($, { sessionId: e.session_id, event: 'start', title: await titleOf($, e), project: folderName(e.cwd), version: VERSION })
     return next(e)
   })
 
