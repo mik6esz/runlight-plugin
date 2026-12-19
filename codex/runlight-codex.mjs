@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Runlight for Codex: Codex's command hooks call this script, which sends each session's state to the Runlight server,
 // the same events the Claude Code plugin sends (docs/codex.md). Nothing else leaves the computer: never a prompt, a
-// reply, a command or a file; only the session id, its folder's name, its state, its plan steps' titles and states,
-// and whether a reply ended with a question mark.
+// reply, a command or a file; only the session id, its name in Codex, its folder's name, its state, its plan steps'
+// titles and states, and whether a reply ended with a question mark.
 //
 //   node runlight-codex.mjs pair CODE [NAME]   pair this computer's Codex with the Runlight app (the code from Pair)
 //   node runlight-codex.mjs install            add the hooks to Codex's hooks.json (then in Codex: /hooks, t)
@@ -11,7 +11,7 @@
 //   node runlight-codex.mjs update             replace this script with the newest one from the Runlight repository
 //   node runlight-codex.mjs hook               what the hooks run (reads Codex's hook event on stdin)
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,11 +19,14 @@ import { fileURLToPath } from "node:url";
 const SERVER = process.env.RUNLIGHT_SERVER || "https://runlight.vercel.app"; // the override is for tests
 const TIMEOUT_MS = 4000;
 /** This script's version: sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = "1.0.1";
+const VERSION = "1.0.2";
 const NEWEST_URL = process.env.RUNLIGHT_UPDATE_URL || "https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/codex/runlight-codex.mjs"; // the override is for tests
 const HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
 const TOKEN_FILE = join(HOME, "runlight.json");
 const HOOKS_FILE = join(HOME, "hooks.json");
+/** Codex's thread names: one JSON line per naming ({ id, thread_name, updated_at }), the newest line winning. */
+const INDEX_FILE = join(HOME, "session_index.jsonl");
+const INDEX_TAIL_BYTES = 256 * 1024;
 const SCRIPT = resolve(fileURLToPath(import.meta.url));
 const MARK = "runlight-codex.mjs";
 
@@ -36,6 +39,28 @@ async function post(path, body, token) {
   return fetch(SERVER + path, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(TIMEOUT_MS) });
 }
 
+/** The session's name in Codex, from the end of its session index (an append-only file, so only its tail is read). */
+function threadName(id) {
+  let fd;
+  try {
+    fd = openSync(INDEX_FILE, "r");
+    const size = fstatSync(fd).size;
+    const length = Math.min(size, INDEX_TAIL_BYTES);
+    const buffer = Buffer.alloc(length);
+    readSync(fd, buffer, 0, length, size - length);
+    const lines = buffer.toString("utf8").split("\n");
+    if (length < size) lines.shift(); // the first line may be cut
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let entry;
+      try { entry = JSON.parse(lines[i]); } catch { continue; }
+      if (entry?.id === id && typeof entry.thread_name === "string" && entry.thread_name.trim()) return cut(entry.thread_name, 200);
+    }
+  } catch { /* no index yet: the app shows the folder */ } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  return undefined;
+}
+
 // The server takes session ids of letters, digits and dashes, at most 64.
 const sessionIdOf = (id) => String(id).replace(/[^A-Za-z0-9-]/g, "-").slice(0, 64);
 const cut = (text, max) => String(text).trim().slice(0, max);
@@ -45,7 +70,8 @@ function eventsFor(input) {
   const sessionId = sessionIdOf(input.session_id ?? "");
   if (!sessionId) return [];
   const project = input.cwd ? cut(basename(input.cwd), 100) || undefined : undefined;
-  const base = { sessionId, ...(project ? { project } : {}) };
+  const title = input.hook_event_name === "SessionEnd" ? undefined : threadName(String(input.session_id));
+  const base = { sessionId, ...(title ? { title } : {}), ...(project ? { project } : {}) };
   switch (input.hook_event_name) {
     case "SessionStart":
       // A compaction restarts nothing the user sees.
