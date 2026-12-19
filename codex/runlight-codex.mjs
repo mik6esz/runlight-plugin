@@ -5,11 +5,12 @@
 // and whether a reply ended with a question mark.
 //
 //   node runlight-codex.mjs pair CODE [NAME]   pair this computer's Codex with the Runlight app (the code from Pair)
-//   node runlight-codex.mjs install            add the hooks to Codex's hooks.json (then trust them in Codex)
+//   node runlight-codex.mjs install            add the hooks to Codex's hooks.json (then in Codex: /hooks, t)
 //   node runlight-codex.mjs uninstall          take them out again
 //   node runlight-codex.mjs status             paired or not, hooks installed or not, the version
 //   node runlight-codex.mjs update             replace this script with the newest one from the Runlight repository
 //   node runlight-codex.mjs hook               what the hooks run (reads Codex's hook event on stdin)
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -18,8 +19,8 @@ import { fileURLToPath } from "node:url";
 const SERVER = process.env.RUNLIGHT_SERVER || "https://runlight.vercel.app"; // the override is for tests
 const TIMEOUT_MS = 4000;
 /** This script's version: sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = "1.0.0";
-const NEWEST_URL = "https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/codex/runlight-codex.mjs";
+const VERSION = "1.0.1";
+const NEWEST_URL = process.env.RUNLIGHT_UPDATE_URL || "https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/codex/runlight-codex.mjs"; // the override is for tests
 const HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
 const TOKEN_FILE = join(HOME, "runlight.json");
 const HOOKS_FILE = join(HOME, "hooks.json");
@@ -110,12 +111,22 @@ async function pair(code, name) {
   mkdirSync(HOME, { recursive: true });
   writeFileSync(TOKEN_FILE, JSON.stringify({ deviceToken }, null, 2) + "\n", { mode: 0o600 });
   console.log(deviceToken === current ? "Paired: Codex here now reports to that phone as well." : "Paired: Codex here now reports its sessions to Runlight.");
-  if (!installed()) console.log("Next: node runlight-codex.mjs install, then trust the hooks in Codex (/hooks).");
+  if (!installed()) console.log("Next: node runlight-codex.mjs install, then in Codex type /hooks and press t to trust them.");
 }
 
 // The hooks this script needs, each running it once per event, in order (no async: events must not overtake each other).
-const EVENTS = { SessionStart: "startup|resume|clear|fork", UserPromptSubmit: null, PermissionRequest: null, PostToolUse: "^update_plan$", Stop: null, Interrupt: null, SessionEnd: null };
-const handler = () => ({ type: "command", command: `node "${SCRIPT}" hook`, timeout: 5 });
+// The status message is also the hook's name in Codex's /hooks list; SessionEnd and Interrupt allow at most 3 seconds.
+const EVENTS = {
+  SessionStart: { matcher: "startup|resume|clear|fork", name: "session start" },
+  UserPromptSubmit: { name: "prompt" },
+  PermissionRequest: { name: "permission request" },
+  PostToolUse: { matcher: "^update_plan$", name: "plan update" },
+  Stop: { name: "turn end" },
+  Interrupt: { name: "interrupt", timeout: 3 },
+  SessionEnd: { name: "session end", timeout: 3 },
+};
+const handler = ({ name, timeout = 5 }) =>
+  ({ type: "command", command: `node "${SCRIPT}" hook`, timeout, statusMessage: `Runlight: ${name}` });
 
 function readHooks() {
   if (!existsSync(HOOKS_FILE)) return { hooks: {} };
@@ -133,14 +144,14 @@ function writeHooks(config) {
 
 function install() {
   const config = readHooks();
-  for (const [event, matcher] of Object.entries(EVENTS)) {
+  for (const [event, spec] of Object.entries(EVENTS)) {
     const groups = (config.hooks[event] ?? []).filter((g) => !ours(g));
-    groups.push({ ...(matcher ? { matcher } : {}), hooks: [handler()] });
+    groups.push({ ...(spec.matcher ? { matcher: spec.matcher } : {}), hooks: [handler(spec)] });
     config.hooks[event] = groups;
   }
   writeHooks(config);
   console.log(`Hooks added to ${HOOKS_FILE} (the old file kept as hooks.json.bak).`);
-  console.log("Open Codex and trust them (/hooks), then start a session." + (readToken() ? "" : " Pair first: node runlight-codex.mjs pair CODE."));
+  console.log("Open Codex, type /hooks and press t on its first screen to trust all of Runlight's hooks, then start a session." + (readToken() ? "" : " Pair first: node runlight-codex.mjs pair CODE."));
 }
 
 function uninstall() {
@@ -160,7 +171,15 @@ function status() {
   console.log(installed() ? `Hooks installed in ${HOOKS_FILE}.` : "Hooks not installed: node runlight-codex.mjs install");
 }
 
-// The newest script replaces this one in place (the hooks call it by its path, so they keep working).
+/** Whether version a (x.y.z) is newer than b. */
+const isNewer = (a, b) => {
+  const [x, y] = [a, b].map((v) => v.split(".").map(Number));
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+  return false;
+};
+
+// The newest script replaces this one in place (the hooks call it by its path, so they keep working), then, if its
+// hooks are installed, the new script writes them again: a new version may name or time them differently.
 async function update() {
   let text;
   try {
@@ -170,10 +189,13 @@ async function update() {
   } catch { return fail("Update failed: the Runlight repository could not be reached."); }
   const newest = text.match(/^const VERSION = "(\d+\.\d+\.\d+)";$/m)?.[1];
   if (!newest || !text.includes("runlight-codex.mjs")) return fail("Update failed: the download is not Runlight for Codex.");
-  if (newest === VERSION) return console.log(`Up to date (${VERSION}).`);
+  if (!isNewer(newest, VERSION)) return console.log(`Up to date (${VERSION}).`);
   writeFileSync(SCRIPT + ".new", text);
   renameSync(SCRIPT + ".new", SCRIPT);
   console.log(`Updated from ${VERSION} to ${newest}.`);
+  if (!installed()) return;
+  try { execFileSync(process.execPath, [SCRIPT, "install"], { stdio: "inherit" }); }
+  catch { fail("Updated, but writing the hooks failed: run node runlight-codex.mjs install."); }
 }
 
 function fail(message) {

@@ -22,14 +22,20 @@ More phones and computers pair the same way, each with each.
 
 ## Codex
 
-Codex reports through its command hooks and one Node script, `codex/runlight-codex.mjs`. Open a new terminal (it starts in your home folder) and download the script; it stays there, and the hooks run it from that folder:
+Codex reports through its command hooks and one Node script, `codex/runlight-codex.mjs` (it needs Node.js 18 or later). Paste this into Codex; it asks to run the commands outside its sandbox, so allow it:
+
+```
+Install Runlight for Codex: in my home folder run this command, then node runlight-codex.mjs install there, and show me what they printed: node -e "fetch('https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/codex/runlight-codex.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('runlight-codex.mjs',t))"
+```
+
+Or run the two commands yourself in a new terminal (it starts in your home folder; the script stays there, and the hooks run it from that folder):
 
 ```
 node -e "fetch('https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/codex/runlight-codex.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('runlight-codex.mjs',t))"
 node runlight-codex.mjs install
 ```
 
-Then in Codex type `/hooks` and trust Runlight's hooks. In the Runlight app tap **Pair a computer** and run, in the same folder, `node runlight-codex.mjs pair CODE`. `node runlight-codex.mjs status` tells whether it is paired and installed, `update` replaces the script with the newest one, `uninstall` takes its hooks out of Codex's `hooks.json`.
+Then restart Codex, type `/hooks` and press **t** on its first screen: that trusts all seven of Runlight's hooks (each named "Runlight: …") at once. In the Runlight app tap **Pair a computer** and ask Codex to run `node runlight-codex.mjs pair CODE` in your home folder (or run it in a terminal there). `node runlight-codex.mjs status` tells whether it is paired and installed, `update` replaces the script with the newest one (then trust the changed hooks again in `/hooks`), `uninstall` takes its hooks out of Codex's `hooks.json`.
 
 ## Commands
 
@@ -47,7 +53,7 @@ A recent Claude Code with plugin hooks modules (the desktop app or the CLI), or 
 
 ## Updates
 
-Claude Code updates the plugin when it refreshes the marketplace; to update by hand: `/plugin marketplace update runlight`, then restart Claude Code. For Codex: `node runlight-codex.mjs update` in the script's folder.
+Claude Code updates the plugin when it refreshes the marketplace; to update by hand: `/plugin marketplace update runlight`, then restart Claude Code. For Codex: `node runlight-codex.mjs update` in your home folder.
 
 ## Availability
 
