@@ -16,10 +16,10 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SERVER = process.env.RUNLIGHT_SERVER || "https://runlight.vercel.app"; // the override is for tests
+const SERVER = process.env.RUNLIGHT_SERVER || "https://runlight.michalszustak.pl"; // the override is for tests
 const TIMEOUT_MS = 4000;
 /** This script's version: sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = "1.0.3";
+const VERSION = "1.0.4";
 const NEWEST_URL = process.env.RUNLIGHT_UPDATE_URL || "https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/codex/runlight-codex.mjs"; // the override is for tests
 const HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
 const TOKEN_FILE = join(HOME, "runlight.json");

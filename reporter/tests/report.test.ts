@@ -1,4 +1,4 @@
-import { expect, test, type TestBody } from 'claude-code/testing'
+import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 type Engine = Parameters<TestBody>[0]
 type On = Parameters<TestBody>[1]
@@ -7,7 +7,7 @@ type Reply = { status: number; text: string }
 
 // Reports leave through a queue the hooks do not wait for: let it run out before looking.
 const settle = async () => {
-  for (let i = 0; i < 500; i++) await Promise.resolve()
+  for (let i = 0; i < 3000; i++) await Promise.resolve()
 }
 
 const ALLOWED = new Set(['sessionId', 'event', 'title', 'project', 'task', 'asks', 'version', 'rested'])
@@ -17,9 +17,8 @@ const SECRETS = ['SECRET PROMPT', 'SECRET DESCRIPTION', 'SECRET REPLY', 'SECRET 
 // Nothing sits beneath the plugin: these hooks stand for the engine (its store, network and classic events).
 // `replies` answers a "METHOD /path" the server would; anything else gets `status`.
 // The first `fails` requests get no answer in time.
-function engine(on: On, stored: string | undefined, status = 204, beats = 0, replies: Record<string, Reply> = {}, fails = 0) {
+function engine(on: On, stored: string | undefined, status = 204, replies: Record<string, Reply> = {}, fails = 0) {
   const sent: Sent[] = []
-  const periods: number[] = []
   const store = new Map<string, unknown>(stored ? [['deviceToken', stored]] : [])
   on('classic.SessionStart', () => ({}))
   on('classic.UserPromptSubmit', () => ({}))
@@ -44,12 +43,11 @@ function engine(on: On, stored: string | undefined, status = 204, beats = 0, rep
   on('ui.toast', () => ({ value: undefined }))
   on('session.waitUntil', () => ({ value: undefined }))
   on('clock.sleep', () => ({ value: undefined }))
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: 1_800_000_000_000 }))
   on('env.get', (_, e) => ({ value: e.name === 'COMPUTERNAME' ? 'HOME-PC' : undefined }))
-  // The heartbeat's interval: the first `beats` periods pass at once, the next is refused, which ends it.
-  on('clock.every', (_, e) => {
-    periods.push(e.ms)
-    if (periods.length > beats) throw new Error('no more periods')
-    return { value: undefined }
+  on('clock.every', () => {
+    throw new Error('no heartbeat here') // refused, which ends it: they have their own tests (computer)
   })
   on('http.fetch', (_, e) => {
     const headers = (e.init?.headers ?? {}) as Record<string, string>
@@ -57,12 +55,70 @@ function engine(on: On, stored: string | undefined, status = 204, beats = 0, rep
     const method = e.init?.method ?? 'GET'
     sent.push({ url: e.url, method, body, auth: headers.authorization, timeoutMs: e.init?.timeoutMs })
     if (sent.length <= fails) throw new Error('timed out')
-    const reply = replies[`${method} ${e.url.replace('https://runlight.vercel.app', '')}`]
+    const reply = replies[`${method} ${e.url.replace('https://runlight.michalszustak.pl', '')}`]
     if (reply) return { value: { status: reply.status, ok: reply.status < 300, headers: {}, text: reply.text } }
     const text = e.url.endsWith('/api/pair/claim') ? JSON.stringify({ deviceToken: 'rld_new' }) : ''
     return { value: { status, ok: status < 300, headers: {}, text } }
   })
-  return { sent, store, periods }
+  return { sent, store }
+}
+
+const MINUTE = 60_000
+const T0 = 1_800_000_000_000
+
+/**
+ * A computer over time: the clock and the shared store in memory, a server that asks for a sign of life every
+ * `server.alive` seconds (none: a server from before it asked) and answers `server.status`.
+ */
+async function computer($: Engine, on: On, entries: Record<string, unknown> = {}, alive: number | undefined = 600) {
+  const clock = mock.clock(on, { now: T0 })
+  // The shared store as the engine keeps it: each write gives its key a new version (mock.store hides what it holds).
+  const store = new Map<string, unknown>(Object.entries({ deviceToken: 'rld_test', ...entries }))
+  const versions = new Map<string, number>([...store.keys()].map(key => [key, 1]))
+  let writes = 1
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('store.get', (_, e) => ({ value: store.get(e.key), ...(e.isVersioned ? { version: versions.get(e.key) ?? 0 } : {}) }) as never)
+  const write = (key: string, value: unknown) => {
+    store.set(key, value)
+    versions.set(key, ++writes)
+  }
+  on('store.set', (_, e) => {
+    const isSet = e.ifVersion === undefined || e.ifVersion === (versions.get(e.key) ?? 0)
+    if (isSet) write(e.key, e.value)
+    return { value: { isSet, version: versions.get(e.key) ?? 0 } }
+  })
+  on('store.delete', (_, e) => {
+    store.delete(e.key)
+    versions.delete(e.key)
+    return { value: { isDeleted: true, version: 0 } }
+  })
+  const server: { alive: number | undefined; status: number } = { alive, status: 204 }
+  const sent: { at: number; body: Record<string, unknown> }[] = []
+  on('command.register', () => ({ value: { command: 'runlight-pair' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('classic.SessionStart', () => ({}))
+  on('classic.UserPromptSubmit', () => ({}))
+  on('classic.Notification', () => ({}))
+  on('classic.Stop', () => ({}))
+  on('classic.Interrupt', () => ({}))
+  on('classic.SessionEnd', () => ({}))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('session.id', () => ({ value: 's-1' }))
+  on('session.waitUntil', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('http.fetch', (_, e) => {
+    sent.push({ at: (clock.now() - T0) / MINUTE, body: JSON.parse(String(e.init?.body)) })
+    const headers: Record<string, string> = server.alive === undefined ? {} : { 'runlight-alive': String(server.alive) }
+    const status = server.alive === undefined && 'sessions' in (sent.at(-1)?.body ?? {}) ? 400 : server.status
+    return { value: { status, ok: status < 300, headers, text: '' } }
+  })
+  const base = { session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: '' }
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.classic.SessionStart({ ...base, source: 'startup' } as never)
+  await clock.settle()
+  const beats = () => sent.filter(x => x.body.event === 'alive').map(x => [Math.round(x.at), x.body.sessions ?? x.body.sessionId])
+  const open = () => [...store.keys()].filter(key => key.startsWith('open:')).sort()
+  return { clock, server, sent, beats, base, write, open }
 }
 
 async function runSession($: Engine) {
@@ -103,7 +159,7 @@ test('a paired computer reports each event with the contract fields only', async
   await settle()
   expect(sent.map(s => s.body?.event)).toEqual(['start', 'prompt', 'task', 'task', 'permission', 'stop', 'end'])
   for (const { url, body, auth } of sent) {
-    expect(url).toBe('https://runlight.vercel.app/api/events')
+    expect(url).toBe('https://runlight.michalszustak.pl/api/events')
     expect(auth).toBe('Bearer rld_test')
     expect(Object.keys(body ?? {}).every(k => ALLOWED.has(k))).toBe(true)
     const task = body?.task as Record<string, unknown> | undefined
@@ -113,7 +169,7 @@ test('a paired computer reports each event with the contract fields only', async
   for (const secret of SECRETS) expect(everything.includes(secret)).toBe(false)
 
   await settle()
-  expect(sent[0]?.body).toEqual({ sessionId: 's-1', event: 'start', title: 'Fix the login', project: 'my-project', version: '0.7.1' })
+  expect(sent[0]?.body).toEqual({ sessionId: 's-1', event: 'start', title: 'Fix the login', project: 'my-project', version: '0.8.0' })
   expect(sent[2]?.body?.task).toEqual({ id: '1', subject: 'Write tests', activeForm: 'Writing tests' })
   expect(sent[3]?.body?.task).toEqual({ id: '1', status: 'completed' })
 })
@@ -134,8 +190,8 @@ test('pairing stores the token the server returns', async ($, on) => {
   const result = await command($, 'runlight-pair', ' k7q-f2m ')
   await settle()
   expect(result.text).toBe('Paired: this computer now reports its sessions to Runlight.')
-  expect(sent[0]?.url).toBe('https://runlight.vercel.app/api/pair/claim')
-  expect(sent[0]?.body).toEqual({ code: 'k7q-f2m', name: 'HOME-PC', source: 'claude', version: '0.7.1' })
+  expect(sent[0]?.url).toBe('https://runlight.michalszustak.pl/api/pair/claim')
+  expect(sent[0]?.body).toEqual({ code: 'k7q-f2m', name: 'HOME-PC', source: 'claude', version: '0.8.0' })
   expect(sent[0]?.auth).toBe(undefined)
   expect(store.get('deviceToken')).toBe('rld_new')
 })
@@ -144,13 +200,13 @@ const command = ($: Engine, name: string, args: string) =>
   $.command.run({ command: name, args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
 
 test('a paired computer pairing again sends its token and the typed name, and keeps its token', async ($, on) => {
-  const { sent, store } = engine(on, 'rld_old', 200, 0, {
+  const { sent, store } = engine(on, 'rld_old', 200, {
     'POST /api/pair/claim': { status: 200, text: JSON.stringify({ deviceToken: 'rld_old' }) },
   })
   const result = await command($, 'runlight-pair', 'K7Q F2M  Work laptop ')
   await settle()
   expect(sent[0]?.auth).toBe('Bearer rld_old')
-  expect(sent[0]?.body).toEqual({ code: 'K7Q F2M', name: 'Work laptop', source: 'claude', version: '0.7.1' })
+  expect(sent[0]?.body).toEqual({ code: 'K7Q F2M', name: 'Work laptop', source: 'claude', version: '0.8.0' })
   expect(result.text).toBe('Paired: this computer now reports to that phone as well; /runlight-phones lists them all.')
   expect(store.get('deviceToken')).toBe('rld_old')
 })
@@ -160,7 +216,7 @@ test('/runlight-phones lists the phones and unpairs the one named by its number'
     { id: 'aaa', name: 'Galaxy S23+', pairedAt: new Date(2026, 11, 17, 9, 5).getTime() },
     { id: 'bbb', name: 'Galaxy Z Fold8', pairedAt: new Date(2026, 11, 17, 21, 40).getTime() },
   ]
-  const { sent, store } = engine(on, 'rld_pc', 204, 0, { 'GET /api/phones': { status: 200, text: JSON.stringify({ phones: list }) } })
+  const { sent, store } = engine(on, 'rld_pc', 204, { 'GET /api/phones': { status: 200, text: JSON.stringify({ phones: list }) } })
   await settle()
   expect((await command($, 'runlight-phones', '')).text).toBe(
     'Phones this computer reports to:\n1. Galaxy S23+, paired 2026-12-17 09:05\n2. Galaxy Z Fold8, paired 2026-12-17 21:40\nUnpair one with /runlight-phones remove NUMBER.',
@@ -168,13 +224,13 @@ test('/runlight-phones lists the phones and unpairs the one named by its number'
   await settle()
   expect((await command($, 'runlight-phones', 'remove 3')).text).toBe('There is no phone 3; /runlight-phones lists them.')
   expect((await command($, 'runlight-phones', 'remove 2')).text).toBe('Unpaired Galaxy Z Fold8.')
-  expect(sent.at(-1)).toMatchObject({ method: 'DELETE', url: 'https://runlight.vercel.app/api/phones?id=bbb', auth: 'Bearer rld_pc' })
+  expect(sent.at(-1)).toMatchObject({ method: 'DELETE', url: 'https://runlight.michalszustak.pl/api/phones?id=bbb', auth: 'Bearer rld_pc' })
   expect(store.get('deviceToken')).toBe('rld_pc')
 })
 
 test('unpairing the last phone, or a token the server no longer knows, leaves the computer unpaired', async ($, on) => {
   const one = [{ id: 'aaa', name: 'Galaxy S23+', pairedAt: 0 }]
-  const { store } = engine(on, 'rld_pc', 204, 0, { 'GET /api/phones': { status: 200, text: JSON.stringify({ phones: one }) } })
+  const { store } = engine(on, 'rld_pc', 204, { 'GET /api/phones': { status: 200, text: JSON.stringify({ phones: one }) } })
   await settle()
   expect((await command($, 'runlight-phones', 'remove 1')).text).toBe(
     'Unpaired Galaxy S23+. It was the last phone, so this computer is no longer paired.',
@@ -216,16 +272,122 @@ test('a question or a plan to approve reports "question", its answer "prompt", a
   for (const secret of ['SECRET QUESTION', 'SECRET PLAN', 'SECRET ANSWER']) expect(everything.includes(secret)).toBe(false)
 })
 
-test('an open session sends a heartbeat with its id alone, every ten minutes', async ($, on) => {
-  const { sent, periods } = engine(on, 'rld_test', 204, 1)
-  on('command.register', () => ({ value: { command: 'runlight-pair' } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  // The beats run off the start hook: let their promise chains settle.
-  for (let i = 0; i < 200; i++) await Promise.resolve()
-  await settle()
-  expect(periods[0]).toBe(600_000)
-  expect(sent.map(x => x.body)).toEqual([{ sessionId: 's-1', event: 'alive' }])
+test('a heartbeat goes out only when the server has not heard from the session for as long as it asked', async ($, on) => {
+  const { clock, sent, beats, base } = await computer($, on)
+  await clock.advance(21 * MINUTE)
+  expect(beats()).toEqual([[10, ['s-1']], [20, ['s-1']]])
+  await clock.advance(6 * MINUTE)
+  await $.classic.UserPromptSubmit({ ...base, prompt: 'x' } as never) // at 27: the next is due from 37 on, so at 40
+  await clock.advance(14 * MINUTE)
+  expect(beats().slice(2)).toEqual([[40, ['s-1']]])
+  expect(sent.filter(x => x.body.event === 'alive').every(x => Object.keys(x.body).length === 2)).toBe(true)
+})
+
+test('the server sets how often: slower, faster, and each session for itself when it asks for nothing', async ($, on) => {
+  const { clock, server, beats } = await computer($, on, {}, 1800)
+  await clock.advance(61 * MINUTE)
+  expect(beats()).toEqual([[30, ['s-1']], [60, ['s-1']]])
+  server.alive = undefined // an older server is back, and refuses the next one: the session speaks for itself from then on
+  await clock.advance(60 * MINUTE)
+  expect(beats().slice(2)).toEqual([[90, ['s-1']], [95, 's-1'], [105, 's-1'], [115, 's-1']])
+  server.alive = 600
+  await clock.advance(20 * MINUTE)
+  expect(beats().slice(6)).toEqual([[125, 's-1'], [135, ['s-1']]])
+})
+
+test('one heartbeat speaks for every open session of the computer, and a record left behind goes', async ($, on) => {
+  const { clock, beats, write, open } = await computer($, on, {
+    'open:s-2': { tick: T0 - MINUTE, heard: T0 - 3 * MINUTE },
+    'open:gone': { tick: T0 - 60 * MINUTE, heard: T0 - 60 * MINUTE },
+    'open:broken': 'x',
+  })
+  // s-2 looks in as another process would; it was last heard from 3 minutes before this session started.
+  for (let i = 0; i < 4; i++) {
+    await clock.advance(5 * MINUTE)
+    write('open:s-2', { tick: clock.now() - MINUTE, heard: T0 - 3 * MINUTE })
+  }
+  const [first, ...rest] = beats()
+  expect(first?.[0]).toBe(10)
+  expect([...(first?.[1] as string[])].sort()).toEqual(['s-1', 's-2'])
+  expect(rest.map(x => x[0])).toEqual([20])
+  expect(open()).toEqual(['open:s-1', 'open:s-2'])
+})
+
+test('another session having sent the heartbeat, this one sends none, unless it was left out', async ($, on) => {
+  const { clock, beats, write } = await computer($, on)
+  await clock.advance(9 * MINUTE)
+  write('beat', { at: clock.now(), sessions: ['s-1', 's-2'] })
+  await clock.advance(9 * MINUTE)
+  expect(beats()).toEqual([])
+  write('beat', { at: clock.now(), sessions: ['s-2'] })
+  await clock.advance(3 * MINUTE)
+  expect(beats()).toEqual([[20, ['s-1']]])
+})
+
+test('after the computer slept, one heartbeat brings back all its sessions', async ($, on) => {
+  const { clock, beats, write } = await computer($, on)
+  await clock.advance(5 * MINUTE)
+  // Asleep for eight hours: no session looked in meanwhile, so both records are as old.
+  write('open:s-1', { tick: T0 - 480 * MINUTE, heard: T0 - 480 * MINUTE })
+  write('open:s-2', { tick: T0 - 482 * MINUTE, heard: T0 - 490 * MINUTE })
+  await clock.advance(5 * MINUTE)
+  expect(beats().map(x => [x[0], [...(x[1] as string[])].sort()])).toEqual([[10, ['s-1', 's-2']]])
+})
+
+test('a heartbeat the server did not take is tried again at the next look', async ($, on) => {
+  const { clock, server, beats } = await computer($, on)
+  server.status = 503
+  await clock.advance(11 * MINUTE)
+  server.status = 204
+  await clock.advance(5 * MINUTE)
+  expect(beats().map(x => x[0])).toEqual([10, 10, 15])
+})
+
+test('a state the server already has is not sent again for ten minutes', async ($, on) => {
+  const { clock, sent, base } = await computer($, on)
+  const permission = () => $.classic.Notification({ ...base, message: 'x', notification_type: 'permission_prompt' } as never)
+  const prompt = (session_title?: string) => $.classic.UserPromptSubmit({ ...base, prompt: 'x', session_title } as never)
+  const events = async () => {
+    await clock.settle()
+    return sent.splice(0).map(x => x.body.event)
+  }
+  await events()
+  for (let i = 0; i < 5; i++) await permission()
+  expect(await events()).toEqual(['permission'])
+  for (const title of ['Fix', 'Fix', undefined, 'Fix the login']) await prompt(title)
+  expect(await events()).toEqual(['prompt', 'prompt'])
+  await $.classic.Stop({ ...base, stop_hook_active: false, last_assistant_message: 'Done.' } as never)
+  await $.classic.Stop({ ...base, stop_hook_active: false, last_assistant_message: 'Shall I?' } as never)
+  expect(await events()).toEqual(['stop', 'stop'])
+  await permission()
+  await events()
+  await clock.advance(11 * MINUTE)
+  await events()
+  await permission()
+  expect(await events()).toEqual(['permission'])
+})
+
+test('a report lost on the way is not taken for one the server has', async ($, on) => {
+  const { clock, server, sent, base } = await computer($, on)
+  server.status = 503
+  await $.classic.UserPromptSubmit({ ...base, prompt: 'x' } as never)
+  await clock.advance(MINUTE)
+  server.status = 204
+  sent.splice(0)
+  await $.classic.UserPromptSubmit({ ...base, prompt: 'x' } as never)
+  await clock.settle()
+  expect(sent.map(x => x.body.event)).toEqual(['prompt'])
+})
+
+test('the session after /clear starts afresh, the one before it is no longer open', async ($, on) => {
+  const { clock, sent, base, open } = await computer($, on)
+  await $.classic.UserPromptSubmit({ ...base, prompt: 'x', session_title: 'Old' } as never)
+  await $.classic.SessionEnd({ ...base, reason: 'clear' } as never)
+  await $.classic.SessionStart({ ...base, session_id: 's-9', source: 'clear' } as never)
+  await $.classic.UserPromptSubmit({ ...base, session_id: 's-9', prompt: 'x', session_title: 'Old' } as never)
+  await clock.settle()
+  expect(sent.map(x => [x.body.sessionId, x.body.event])).toEqual([['s-1', 'start'], ['s-1', 'prompt'], ['s-1', 'end'], ['s-9', 'start'], ['s-9', 'prompt']])
+  expect(open()).toEqual(['open:s-9'])
 })
 
 test('a turn ending on a wrap-up card that asks reports "question" at its end, with no card text', async ($, on) => {
@@ -285,23 +447,25 @@ test('a turn that ends with background work still running reports "background", 
 })
 
 test('a report the server does not answer in time is tried once more, given longer', async ($, on) => {
-  const { sent } = engine(on, 'rld_test', 204, 0, {}, 1)
+  const { sent } = engine(on, 'rld_test', 204, {}, 1)
   await $.classic.UserPromptSubmit({ session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: '', prompt: 'x' } as never)
   await settle()
   expect(sent.map(x => [x.body?.event, x.timeoutMs])).toEqual([['prompt', 5000], ['prompt', 10000]])
 })
 
 test('/runlight-log keeps the last reports only once turned on, with no session content', async ($, on) => {
-  const { store } = engine(on, 'rld_test', 204, 0, {}, 1)
+  const { store } = engine(on, 'rld_test', 204, {}, 1)
   const prompt = { session_id: 's-12345678-abc', cwd: 'Z:\\w\\p', transcript_path: '', prompt: 'SECRET PROMPT' }
   await $.classic.UserPromptSubmit(prompt as never)
   await settle()
   expect(store.get('log')).toBe(undefined)
   expect((await $.command.run({ command: 'runlight-log', args: 'on' } as never))?.text).toContain('on')
-  await $.classic.UserPromptSubmit(prompt as never)
+  await $.classic.UserPromptSubmit({ ...prompt, session_title: 'SECRET TITLE' } as never)
+  await $.classic.UserPromptSubmit({ ...prompt, session_title: 'SECRET TITLE' } as never)
   await settle()
   const shown = (await $.command.run({ command: 'runlight-log', args: '' } as never))?.text ?? ''
   expect(shown).toContain('prompt s-123456: 204')
+  expect(shown).toContain('prompt s-123456: nothing new, not sent')
   expect(shown.includes('SECRET')).toBe(false)
   await $.command.run({ command: 'runlight-log', args: 'off' } as never)
   expect(store.get('log')).toBe(undefined)
@@ -310,14 +474,16 @@ test('/runlight-log keeps the last reports only once turned on, with no session 
 test('a turn cut short, by an interrupt or an API error, reports its end; a subagent\'s error does not', async ($, on) => {
   const { sent } = engine(on, 'rld_test')
   const base = { session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: 'C:\\t.jsonl' }
+  const prompt = () => $.classic.UserPromptSubmit({ ...base, transcript_path: '', prompt: 'x' } as never)
+  await prompt()
   await $.classic.Interrupt({ ...base, source: 'user', reason: 'stop' } as never)
+  await prompt()
   await $.classic.StopFailure({ ...base, error: 'overloaded', error_details: 'SECRET DETAILS', last_assistant_message: 'SECRET REPLY' } as never)
+  await prompt()
   await $.classic.StopFailure({ ...base, agent_id: 'a1', error: 'overloaded' } as never)
   await settle()
-  expect(sent.map(x => x.body)).toEqual([
-    { sessionId: 's-1', event: 'stop', project: 'p' },
-    { sessionId: 's-1', event: 'stop', project: 'p' },
-  ])
+  const [prompted, stopped] = ['prompt', 'stop'].map(event => ({ sessionId: 's-1', event, project: 'p' }))
+  expect(sent.map(x => x.body)).toEqual([prompted, stopped, prompted, stopped, prompted])
 })
 
 test('a compaction in the middle of a turn reports nothing', async ($, on) => {
@@ -329,20 +495,26 @@ test('a compaction in the middle of a turn reports nothing', async ($, on) => {
   expect(sent.map(x => x.body?.event)).toEqual(['start'])
 })
 
-test('an answered permission reports "prompt" once, and only after a permission was reported', async ($, on) => {
-  const { sent } = engine(on, 'rld_test')
-  const base = { session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: '' }
+test('an answered permission reports "prompt" once the work lasts, and only after a permission was reported', async ($, on) => {
+  const { clock, sent, base } = await computer($, on)
   const state = (status: string) => $.session.state({ status } as never)
+  const permission = () => $.classic.Notification({ ...base, message: 'x', notification_type: 'permission_prompt' } as never)
   await state('busy')
-  await $.classic.Notification({ ...base, message: 'x', notification_type: 'permission_prompt' })
+  await permission()
   await state('waiting')
   await state('busy')
   await state('busy')
-  await $.classic.Notification({ ...base, message: 'x', notification_type: 'permission_prompt' })
+  await clock.advance(4000)
+  // Answered, and the next one comes within a second: still waiting for a permission, nothing to tell.
+  await permission()
+  await state('busy')
+  await clock.advance(1000)
+  await permission()
+  await clock.advance(10_000)
   await $.classic.Interrupt({ ...base, source: 'user', reason: 'permission_denied' } as never)
   await state('busy')
-  await settle()
-  expect(sent.map(x => x.body?.event)).toEqual(['permission', 'prompt', 'permission', 'stop'])
+  await clock.advance(10_000)
+  expect(sent.map(x => x.body.event)).toEqual(['start', 'permission', 'prompt', 'permission', 'stop'])
 })
 
 test('only a resumed session tells how long ago its last reply ended', async ($, on) => {

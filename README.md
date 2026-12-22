@@ -25,7 +25,7 @@ More phones and computers pair the same way, each with each.
 Codex reports through its command hooks and one Node script, `codex/runlight-codex.mjs` (it needs Node.js 18 or later). On your computer, in a terminal in your home folder, type these two commands (the script stays in that folder: the hooks run it from there):
 
 ```
-node -e "fetch('https://runlight.vercel.app/codex.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('runlight-codex.mjs',t))"
+node -e "fetch('https://runlight.michalszustak.pl/codex.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('runlight-codex.mjs',t))"
 node runlight-codex.mjs install
 ```
 

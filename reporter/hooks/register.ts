@@ -1,8 +1,8 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-const SERVER = 'https://runlight.vercel.app'
+const SERVER = 'https://runlight.michalszustak.pl'
 /** This plugin's version (.claude-plugin/plugin.json): sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = '0.7.1'
+const VERSION = '0.8.0'
 const TOKEN_KEY = 'deviceToken'
 // A server waking up after a quiet spell may miss the first deadline: one more try, given longer.
 const REPORT_TIMEOUT_MS = 5000
@@ -13,8 +13,22 @@ const LOG_ON_KEY = 'logOn'
 const LOG_KEY = 'log'
 const LOG_LINES = 50
 const PAIR_TIMEOUT_MS = 10_000
-// The app greys out a session with no sign of life for 25 minutes (docs/app.md): two missed beats and a margin.
-const ALIVE_EVERY_MS = 10 * 60 * 1000
+// Each open session looks this often whether the computer owes the server a sign of life (beat).
+const TICK_MS = 5 * 60 * 1000
+// How long the computer may stay silent: what the server's answers ask for (their runlight-alive header), kept for all
+// sessions; until one has asked, each session beats for itself, this often.
+const PACE_KEY = 'aliveMs'
+const DEFAULT_ALIVE_MS = 10 * 60 * 1000
+const BEAT_MARGIN_MS = 30 * 1000 // a tick a little early still counts, or the beat would wait for the next one
+// The last heartbeat sent for this computer's sessions, and each open session's own record.
+const BEAT_KEY = 'beat'
+const OPEN_PREFIX = 'open:'
+const MAX_SESSIONS = 100 // the server takes no more at once
+// Work going on after an answered permission is told only once it lasts: the next prompt often comes at once.
+const RESUME_HOLD_MS = 3000
+// A state the server already has is not sent again for this long (then it is, in case the server lost it).
+const REPEAT_MS = 10 * 60 * 1000
+const STATES = new Set(['prompt', 'permission', 'question', 'background', 'stop'])
 const TASK_STATUSES = new Set(['pending', 'in_progress', 'completed', 'deleted'])
 const PAIR_CODE_LENGTH = 6
 const NAME_MAX = 100
@@ -24,7 +38,7 @@ type TaskChange = { id: string; subject?: string; activeForm?: string; status?: 
 // Exactly the fields the server accepts (server/lib/session.ts): never prompts, code, tool input or output.
 type Report = {
   sessionId: string
-  event: 'start' | 'prompt' | 'task' | 'permission' | 'question' | 'stop' | 'background' | 'end' | 'alive'
+  event: 'start' | 'prompt' | 'task' | 'permission' | 'question' | 'stop' | 'background' | 'end'
   asks?: true
   title?: string
   project?: string
@@ -34,6 +48,14 @@ type Report = {
   /** Only on a resumed session's start: seconds since its last reply ended. */
   rested?: number
 }
+
+/** A heartbeat: for every open session of this computer, or for one, as an older server takes it. */
+type Alive = { event: 'alive'; sessions: string[] } | { event: 'alive'; sessionId: string }
+
+/** An open session: when it last looked in, and when the server last heard from it (but for another session's heartbeat). */
+type Open = { tick: number; heard: number }
+/** A shared heartbeat: when, and for which sessions. */
+type Beat = { at: number; sessions: string[] }
 
 const cut = (value: unknown, max: number): string | undefined =>
   typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined
@@ -46,6 +68,11 @@ const WRAP_UP_TOOL = 'mcp__ccd_turn__wrap_up'
 let turnEndsAsking = false
 // A permission prompt was reported and nothing since: the engine turning busy again means it was answered.
 let awaitingPermission = false
+// Counts the reports asked for: work resumed after a permission is told only if none came meanwhile.
+let asked = 0
+// The last report the server took, by the token it took it from, and when it last heard from this session.
+let told: { token: string; sessionId: string; at: number; event: string; title?: string; asks: boolean } | undefined
+let heardAt = 0
 
 /** A resumed session was done when Claude was closed: with this the server shows it ready since then, not idle. */
 const restedFor = (e: { source?: string; seconds_since_last_response?: number }): { rested?: number } =>
@@ -102,48 +129,139 @@ async function deviceToken($: EngineInterface): Promise<string | undefined> {
 let outbox: Promise<void> = Promise.resolve()
 
 function send($: EngineInterface, body: Report): Promise<void> {
+  asked++
   outbox = outbox.then(() => report($, body))
   // A headless run (claude -p) waits for the queue before it exits; an interactive one is never held.
   $.session.waitUntil(outbox, { label: 'runlight report' })
   return Promise.resolve()
 }
 
+/** The server has this state of the session, with this title, already: another report would only cost a request. */
+const nothingNew = (body: Report, token: string, now: number): boolean =>
+  told !== undefined &&
+  STATES.has(body.event) &&
+  told.token === token &&
+  told.sessionId === body.sessionId &&
+  told.event === body.event &&
+  told.asks === (body.asks === true) &&
+  (body.title === undefined || body.title === told.title) &&
+  now - told.at < REPEAT_MS
+
 async function report($: EngineInterface, body: Report): Promise<void> {
   try {
     const current = await deviceToken($)
     if (!current) return await note($, body, 'not paired, not sent')
-    let lost = 'no answer'
-    for (const [attempt, timeoutMs] of [REPORT_TIMEOUT_MS, RETRY_TIMEOUT_MS].entries()) {
-      if (attempt > 0) await $.clock.sleep(RETRY_AFTER_MS)
-      const response = await $.http
-        .fetch(`${SERVER}/api/events`, {
-          method: 'POST',
-          headers: { authorization: `Bearer ${current}`, 'content-type': 'application/json' },
-          body: JSON.stringify(body),
-          timeoutMs,
-        })
-        .catch(() => undefined)
-      if (!response || response.status >= 500) {
-        lost = response ? String(response.status) : 'no answer'
-        continue
-      }
-      if (response.status === 401 && (await deviceToken($)) === current) {
-        await forget($, current)
-        $.ui.toast('Runlight: this computer is no longer paired; pair it again with /runlight-pair.')
-      }
-      return await note($, body, `${response.status}${attempt > 0 ? ' after a retry' : ''}`)
-    }
-    await note($, body, `lost (${lost}, twice)`)
+    if (nothingNew(body, current, await $.clock.now())) return await note($, body, 'nothing new, not sent')
+    if (await deliver($, current, body)) {
+      heardAt = await $.clock.now()
+      const { sessionId } = body
+      // A task counts as work (the server's status after it).
+      const event = body.event === 'task' ? 'prompt' : body.event
+      const title = body.title ?? (told?.sessionId === sessionId ? told.title : undefined)
+      told = { token: current, sessionId, at: heardAt, event, title, asks: body.asks === true }
+    } else told = undefined // whatever it was, the next report goes out
   } catch {
     // The phone misses one update; the session goes on.
   }
 }
 
-async function note($: EngineInterface, body: Report, result: string): Promise<void> {
+/** Sends one report, trying once more when the server does not answer; whether the server took it. */
+async function deliver($: EngineInterface, current: string, body: Report | Alive): Promise<boolean> {
+  let lost = 'no answer'
+  for (const [attempt, timeoutMs] of [REPORT_TIMEOUT_MS, RETRY_TIMEOUT_MS].entries()) {
+    if (attempt > 0) await $.clock.sleep(RETRY_AFTER_MS)
+    const response = await $.http
+      .fetch(`${SERVER}/api/events`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${current}`, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        timeoutMs,
+      })
+      .catch(() => undefined)
+    if (!response || response.status >= 500) {
+      lost = response ? String(response.status) : 'no answer'
+      continue
+    }
+    if (response.status === 401 && (await deviceToken($)) === current) {
+      await forget($, current)
+      $.ui.toast('Runlight: this computer is no longer paired; pair it again with /runlight-pair.')
+    }
+    // 400: an older server, which does not know a shared heartbeat. Any other refusal says nothing about the pace.
+    if (response.ok || response.status === 400) await keepPace($, Number(response.headers['runlight-alive']) * 1000)
+    await note($, body, `${response.status}${attempt > 0 ? ' after a retry' : ''}`)
+    return response.ok
+  }
+  await note($, body, `lost (${lost}, twice)`)
+  return false
+}
+
+/** Keeps what the server asked for, for every session; a server that asks for nothing takes no shared heartbeat. */
+async function keepPace($: EngineInterface, aliveMs: number): Promise<void> {
+  const kept = await $.store.get(PACE_KEY)
+  if (aliveMs > 0 ? kept !== aliveMs : kept !== undefined) await (aliveMs > 0 ? $.store.set(PACE_KEY, aliveMs) : $.store.delete(PACE_KEY))
+}
+
+const isOpen = (value: unknown): value is Open => typeof fields(value).tick === 'number' && typeof fields(value).heard === 'number'
+const isBeat = (value: unknown): value is Beat => typeof fields(value).at === 'number' && Array.isArray(fields(value).sessions)
+
+/** Records this session as open, for the computer's other sessions to see. */
+const lookIn = ($: EngineInterface, sessionId: string, now: number) =>
+  $.store.set(OPEN_PREFIX + sessionId, { tick: now, heard: heardAt } satisfies Open)
+
+/**
+ * The computer's other open sessions. Each looks in every TICK_MS, so one that has not since a tick before this session's
+ * own last look has ended without saying so, and its record goes. By that look, not by the clock: after the computer
+ * slept every record is as old.
+ */
+async function otherSessions($: EngineInterface, own: string, lastLook: number): Promise<Map<string, Open>> {
+  const others = new Map<string, Open>()
+  for (const key of await $.store.keys()) {
+    const id = key.slice(OPEN_PREFIX.length)
+    if (!key.startsWith(OPEN_PREFIX) || id === own) continue
+    const open = await $.store.get(key)
+    if (isOpen(open) && open.tick >= lastLook - TICK_MS) others.set(id, open)
+    else await $.store.delete(key)
+  }
+  return others
+}
+
+/**
+ * The heartbeat: one request for all of this computer's open sessions, from whichever finds first that the server has not
+ * heard of one of them for as long as it asked. A computer asleep or off sends none, and the phone says "no data".
+ */
+async function beat($: EngineInterface): Promise<void> {
+  const current = await deviceToken($)
+  if (!current) return
+  const sessionId = await $.session.id()
+  const now = await $.clock.now()
+  const before = await $.store.get(OPEN_PREFIX + sessionId)
+  await lookIn($, sessionId, now)
+  const asks = await $.store.get(PACE_KEY)
+  if (typeof asks !== 'number') {
+    // No server has asked for shared ones: this session's own.
+    if (now - heardAt >= DEFAULT_ALIVE_MS - BEAT_MARGIN_MS && (await deliver($, current, { event: 'alive', sessionId }))) heardAt = now
+    return
+  }
+  const open = await otherSessions($, sessionId, isOpen(before) ? before.tick : now - TICK_MS)
+  open.set(sessionId, { tick: now, heard: heardAt })
+  const { value, version } = await $.store.get(BEAT_KEY, { isVersioned: true })
+  const last: Beat = isBeat(value) ? value : { at: 0, sessions: [] }
+  const quietest = Math.min(...[...open].map(([id, { heard }]) => Math.max(heard, last.sessions.includes(id) ? last.at : 0)))
+  if (now - quietest < asks - BEAT_MARGIN_MS) return
+  // Whoever writes first sends it; one that finds the record changed leaves it to them.
+  const sessions = [...open.keys()].slice(-MAX_SESSIONS)
+  const { isSet } = await $.store.set(BEAT_KEY, { at: now, sessions } satisfies Beat, { ifVersion: version })
+  if (!isSet) return
+  if (await deliver($, current, { event: 'alive', sessions })) heardAt = now
+  else await $.store.set(BEAT_KEY, last) // the next look tries again
+}
+
+async function note($: EngineInterface, body: Report | Alive, result: string): Promise<void> {
   if ((await $.store.get(LOG_ON_KEY)) !== true) return
   const kept = await $.store.get(LOG_KEY)
   const lines = Array.isArray(kept) ? kept.filter((line): line is string => typeof line === 'string') : []
-  const line = `${new Date().toISOString()} ${body.event} ${body.sessionId.slice(0, 8)}: ${result}`
+  const whose = 'sessions' in body ? `${body.sessions.length} open` : body.sessionId.slice(0, 8)
+  const line = `${new Date().toISOString()} ${body.event} ${whose}: ${result}`
   await $.store.set(LOG_KEY, [...lines, line].slice(-LOG_LINES))
 }
 
@@ -266,9 +384,8 @@ export const register: Register = on => {
     await $.command.register({ name: 'runlight-pair', description: 'Pair this computer with a phone in the Runlight app' })
     await $.command.register({ name: 'runlight-phones', description: 'List the phones this computer reports to, or unpair one' })
     await $.command.register({ name: 'runlight-log', description: 'Show the last reports to the Runlight server; "on" or "off" to keep them' })
-    // A heartbeat while the session is open: a computer asleep or off stops it, and the phone says "no data".
-    $.clock.every(ALIVE_EVERY_MS, () => {
-      $.session.id().then(sessionId => send($, { sessionId, event: 'alive' }), () => {})
+    $.clock.every(TICK_MS, () => {
+      beat($).catch(() => {}) // the store busy: the next look, or another session's, sends it
     })
     return next(e)
   })
@@ -280,6 +397,9 @@ export const register: Register = on => {
   on('classic.SessionStart', async ($, e, next) => {
     // A compaction, often in the middle of a turn, restarts nothing the user sees: a start would show the session idle.
     if (e.source === 'compact') return next(e)
+    // Also after /clear, which goes on with a new session. The start below is on its way: heard from, as of now.
+    heardAt = await $.clock.now()
+    await lookIn($, e.session_id, heardAt).catch(() => {})
     await send($, { sessionId: e.session_id, event: 'start', title: await titleOf($, e), project: folderName(e.cwd), version: VERSION, ...restedFor(e) })
     return next(e)
   })
@@ -317,11 +437,16 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The permission was answered and the turn goes on (no classic hook tells that): back to work.
+  // The permission was answered and the turn goes on (no classic hook tells that): back to work, unless something else,
+  // often the next permission, comes within RESUME_HOLD_MS.
   on('session.state', async ($, e, next) => {
     if (awaitingPermission && e.status === 'busy') {
       awaitingPermission = false
-      await send($, { sessionId: await $.session.id(), event: 'prompt' })
+      const sessionId = await $.session.id()
+      const before = asked
+      $.clock.after(RESUME_HOLD_MS, () => {
+        if (asked === before) void send($, { sessionId, event: 'prompt' })
+      })
     }
     return next(e)
   })
@@ -366,7 +491,7 @@ export const register: Register = on => {
   on('classic.SessionEnd', async ($, e, next) => {
     await send($, { sessionId: e.session_id, event: 'end' })
     // The session is closing: let the queue out first.
-    await outbox
+    await Promise.all([outbox, $.store.delete(OPEN_PREFIX + e.session_id).catch(() => {})])
     return next(e)
   })
 }
