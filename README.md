@@ -1,6 +1,6 @@
 # Runlight for Claude Code and Codex
 
-The Claude Code plugin and the Codex script for **Runlight**, the Android app that shows how your Claude Code and Codex sessions are doing: which one is working, which one has a question or needs your permission, which one is waiting for you, and how many tasks are done. In a notification (a Live Update on Android 16+), in a bubble over other apps, in a quick settings tile and in a home screen widget.
+The Claude Code plugin and the Codex script for **Runlight**, the Android app that shows how your Claude Code and Codex sessions are doing: which one is working, which one has a question or needs your permission, which one is waiting for you, for how long, and how far a Codex plan is. In a notification (a Live Update on Android 16+), in a bubble over other apps, in a quick settings tile and in a home screen widget.
 
 ## Install
 
@@ -39,15 +39,15 @@ Then restart Codex, type `/hooks` and press **t** on its first screen: that trus
 
 ## What leaves your computer
 
-Only this: a random session id, the session's state, its title, the name of its folder, its tasks' titles and states, whether a reply ends with a question mark (yes or no), and every 10 minutes a sign that the session is open; when an earlier session is opened again, how long ago its last reply ended; when pairing, the computer's name; at pairing and at each session's start, the tool (Claude Code or Codex) and the plugin's or script's version. The Codex script sends the same (the session's title is its name in Codex, read from Codex's own session index), without the sign every 10 minutes (Codex runs hooks only on events). Never your prompts, code, files, tool inputs or outputs, or Claude's replies. The code in `reporter/hooks/register.ts` (and in `codex/runlight-codex.mjs` for Codex) builds every report, and `reporter/tests/report.test.ts` checks that nothing else is sent. The server deletes a session 24 hours after its last event.
+Only this: a random session id, the session's state, its title, the name of its folder, its tasks' titles and states, whether a reply ends with a question mark (yes or no), and every 10 minutes a sign that the session is open; when an earlier session is opened again, how long ago its last reply ended; when pairing, the computer's name; at pairing and at each session's start, the tool (Claude Code or Codex) and the plugin's or script's version. The Codex script sends the same (the session's title is its name in Codex, read from Codex's own session index), without the sign every 10 minutes (Codex runs hooks only on events). Never your prompts, code, files, tool inputs or outputs, or the replies of Claude Code or Codex. The code in `reporter/hooks/register.ts` (and in `codex/runlight-codex.mjs` for Codex) builds every report, and `reporter/tests/report.test.ts` checks that nothing else is sent. The server deletes a session 24 hours after its last event.
 
 ## Requirements
 
-A recent Claude Code with plugin hooks modules (the desktop app or the CLI), or Codex with Node.js 18 or later, and the Runlight app on an Android phone (8.0 or later).
+Claude Code 2.1.345 or later (the desktop app or the CLI, not cloud sessions), or Codex with Node.js 18 or later, and the Runlight app on an Android phone (8.0 or later).
 
 ## Updates
 
-Claude Code updates the plugin when it refreshes the marketplace; to update by hand: `/plugin marketplace update runlight`, then restart Claude Code. For Codex: `node runlight-codex.mjs update` in your home folder.
+Claude Code updates the plugin when it refreshes the marketplace; to update by hand: `/plugin marketplace update runlight`, then `/reload-plugins` in the sessions already open. For Codex: `node runlight-codex.mjs update` in your home folder.
 
 ## Availability
 
