@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 const SERVER = 'https://runlight.vercel.app'
 /** This plugin's version (.claude-plugin/plugin.json): sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = '0.7.0'
+const VERSION = '0.7.1'
 const TOKEN_KEY = 'deviceToken'
 // A server waking up after a quiet spell may miss the first deadline: one more try, given longer.
 const REPORT_TIMEOUT_MS = 5000
@@ -15,7 +15,7 @@ const LOG_LINES = 50
 const PAIR_TIMEOUT_MS = 10_000
 // The app greys out a session with no sign of life for 25 minutes (docs/app.md): two missed beats and a margin.
 const ALIVE_EVERY_MS = 10 * 60 * 1000
-const TASK_STATUSES = new Set(['pending', 'in_progress', 'completed'])
+const TASK_STATUSES = new Set(['pending', 'in_progress', 'completed', 'deleted'])
 const PAIR_CODE_LENGTH = 6
 const NAME_MAX = 100
 const NOT_PAIRED = 'Not paired: in the Runlight app tap Pair, then type /runlight-pair CODE.'
@@ -31,6 +31,8 @@ type Report = {
   task?: TaskChange
   /** Only on a session's start. */
   version?: string
+  /** Only on a resumed session's start: seconds since its last reply ended. */
+  rested?: number
 }
 
 const cut = (value: unknown, max: number): string | undefined =>
@@ -42,6 +44,14 @@ const WRAP_UP_TOOL = 'mcp__ccd_turn__wrap_up'
 
 // This session's turn ends on a wrap-up card that asks (one module per session; a reload forgets it, as it should).
 let turnEndsAsking = false
+// A permission prompt was reported and nothing since: the engine turning busy again means it was answered.
+let awaitingPermission = false
+
+/** A resumed session was done when Claude was closed: with this the server shows it ready since then, not idle. */
+const restedFor = (e: { source?: string; seconds_since_last_response?: number }): { rested?: number } =>
+  e.source === 'resume' && typeof e.seconds_since_last_response === 'number' && e.seconds_since_last_response >= 0
+    ? { rested: Math.round(e.seconds_since_last_response) }
+    : {}
 
 /** The reply's last non-empty line, markdown marks aside, ends with a question mark. */
 function endsOnQuestion(reply: unknown): boolean {
@@ -268,12 +278,15 @@ export const register: Register = on => {
   on('command.run', { command: 'runlight-log' }, async ($, e) => ({ text: await log($, e.args) }))
 
   on('classic.SessionStart', async ($, e, next) => {
-    await send($, { sessionId: e.session_id, event: 'start', title: await titleOf($, e), project: folderName(e.cwd), version: VERSION })
+    // A compaction, often in the middle of a turn, restarts nothing the user sees: a start would show the session idle.
+    if (e.source === 'compact') return next(e)
+    await send($, { sessionId: e.session_id, event: 'start', title: await titleOf($, e), project: folderName(e.cwd), version: VERSION, ...restedFor(e) })
     return next(e)
   })
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
     turnEndsAsking = false
+    awaitingPermission = false
     await send($, { sessionId: e.session_id, event: 'prompt', title: await titleOf($, e), project: folderName(e.cwd) })
     return next(e)
   })
@@ -298,12 +311,23 @@ export const register: Register = on => {
 
   on('classic.Notification', async ($, e, next) => {
     if (e.notification_type === 'permission_prompt') {
+      awaitingPermission = true
       await send($, { sessionId: e.session_id, event: 'permission', project: folderName(e.cwd) })
     }
     return next(e)
   })
 
+  // The permission was answered and the turn goes on (no classic hook tells that): back to work.
+  on('session.state', async ($, e, next) => {
+    if (awaitingPermission && e.status === 'busy') {
+      awaitingPermission = false
+      await send($, { sessionId: await $.session.id(), event: 'prompt' })
+    }
+    return next(e)
+  })
+
   on('classic.Stop', async ($, e, next) => {
+    awaitingPermission = false
     if (turnEndsAsking) {
       // A card with a question and buttons: a question, as sure as AskUserQuestion's.
       turnEndsAsking = false
@@ -319,6 +343,23 @@ export const register: Register = on => {
     // Only whether the reply ends on a question goes out, never the reply: the app treats it as a question if asked to.
     const asks = endsOnQuestion(e.last_assistant_message) ? { asks: true as const } : {}
     await send($, { sessionId: e.session_id, event: 'stop', project: folderName(e.cwd), ...asks })
+    return next(e)
+  })
+
+  // A turn cut short has no Stop: interrupted (Esc, a refused permission) or ended by an API error. The session waits for
+  // the user; without this it would show as working for as long as it stays open.
+  on('classic.Interrupt', async ($, e, next) => {
+    turnEndsAsking = false
+    awaitingPermission = false
+    await send($, { sessionId: e.session_id, event: 'stop', project: folderName(e.cwd) })
+    return next(e)
+  })
+
+  on('classic.StopFailure', async ($, e, next) => {
+    if (e.agent_id) return next(e) // a subagent's: the turn itself goes on
+    turnEndsAsking = false
+    awaitingPermission = false
+    await send($, { sessionId: e.session_id, event: 'stop', project: folderName(e.cwd) })
     return next(e)
   })
 

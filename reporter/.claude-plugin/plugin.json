@@ -1,6 +1,6 @@
 {
   "name": "runlight",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Reports your Claude Code sessions' progress to the Runlight Android app",
   "license": "MIT"
 }

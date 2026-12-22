@@ -10,7 +10,7 @@ const settle = async () => {
   for (let i = 0; i < 500; i++) await Promise.resolve()
 }
 
-const ALLOWED = new Set(['sessionId', 'event', 'title', 'project', 'task', 'asks', 'version'])
+const ALLOWED = new Set(['sessionId', 'event', 'title', 'project', 'task', 'asks', 'version', 'rested'])
 const ALLOWED_TASK = new Set(['id', 'subject', 'activeForm', 'status'])
 const SECRETS = ['SECRET PROMPT', 'SECRET DESCRIPTION', 'SECRET REPLY', 'SECRET OUTPUT']
 
@@ -28,6 +28,9 @@ function engine(on: On, stored: string | undefined, status = 204, beats = 0, rep
   on('classic.PostToolUse', () => ({}))
   on('classic.Notification', () => ({}))
   on('classic.Stop', () => ({}))
+  on('classic.Interrupt', () => ({}))
+  on('classic.StopFailure', () => ({}))
+  on('session.state', (_, e) => ({ status: e.status }))
   on('classic.SessionEnd', () => ({}))
   on('store.get', (_, e) => ({ value: store.get(e.key) }))
   on('store.set', (_, e) => {
@@ -110,7 +113,7 @@ test('a paired computer reports each event with the contract fields only', async
   for (const secret of SECRETS) expect(everything.includes(secret)).toBe(false)
 
   await settle()
-  expect(sent[0]?.body).toEqual({ sessionId: 's-1', event: 'start', title: 'Fix the login', project: 'my-project', version: '0.7.0' })
+  expect(sent[0]?.body).toEqual({ sessionId: 's-1', event: 'start', title: 'Fix the login', project: 'my-project', version: '0.7.1' })
   expect(sent[2]?.body?.task).toEqual({ id: '1', subject: 'Write tests', activeForm: 'Writing tests' })
   expect(sent[3]?.body?.task).toEqual({ id: '1', status: 'completed' })
 })
@@ -132,7 +135,7 @@ test('pairing stores the token the server returns', async ($, on) => {
   await settle()
   expect(result.text).toBe('Paired: this computer now reports its sessions to Runlight.')
   expect(sent[0]?.url).toBe('https://runlight.vercel.app/api/pair/claim')
-  expect(sent[0]?.body).toEqual({ code: 'k7q-f2m', name: 'HOME-PC', source: 'claude', version: '0.7.0' })
+  expect(sent[0]?.body).toEqual({ code: 'k7q-f2m', name: 'HOME-PC', source: 'claude', version: '0.7.1' })
   expect(sent[0]?.auth).toBe(undefined)
   expect(store.get('deviceToken')).toBe('rld_new')
 })
@@ -147,7 +150,7 @@ test('a paired computer pairing again sends its token and the typed name, and ke
   const result = await command($, 'runlight-pair', 'K7Q F2M  Work laptop ')
   await settle()
   expect(sent[0]?.auth).toBe('Bearer rld_old')
-  expect(sent[0]?.body).toEqual({ code: 'K7Q F2M', name: 'Work laptop', source: 'claude', version: '0.7.0' })
+  expect(sent[0]?.body).toEqual({ code: 'K7Q F2M', name: 'Work laptop', source: 'claude', version: '0.7.1' })
   expect(result.text).toBe('Paired: this computer now reports to that phone as well; /runlight-phones lists them all.')
   expect(store.get('deviceToken')).toBe('rld_old')
 })
@@ -302,4 +305,59 @@ test('/runlight-log keeps the last reports only once turned on, with no session 
   expect(shown.includes('SECRET')).toBe(false)
   await $.command.run({ command: 'runlight-log', args: 'off' } as never)
   expect(store.get('log')).toBe(undefined)
+})
+
+test('a turn cut short, by an interrupt or an API error, reports its end; a subagent\'s error does not', async ($, on) => {
+  const { sent } = engine(on, 'rld_test')
+  const base = { session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: 'C:\\t.jsonl' }
+  await $.classic.Interrupt({ ...base, source: 'user', reason: 'stop' } as never)
+  await $.classic.StopFailure({ ...base, error: 'overloaded', error_details: 'SECRET DETAILS', last_assistant_message: 'SECRET REPLY' } as never)
+  await $.classic.StopFailure({ ...base, agent_id: 'a1', error: 'overloaded' } as never)
+  await settle()
+  expect(sent.map(x => x.body)).toEqual([
+    { sessionId: 's-1', event: 'stop', project: 'p' },
+    { sessionId: 's-1', event: 'stop', project: 'p' },
+  ])
+})
+
+test('a compaction in the middle of a turn reports nothing', async ($, on) => {
+  const { sent } = engine(on, 'rld_test')
+  const base = { session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: '' }
+  await $.classic.SessionStart({ ...base, source: 'compact' } as never)
+  await $.classic.SessionStart({ ...base, source: 'resume' } as never)
+  await settle()
+  expect(sent.map(x => x.body?.event)).toEqual(['start'])
+})
+
+test('an answered permission reports "prompt" once, and only after a permission was reported', async ($, on) => {
+  const { sent } = engine(on, 'rld_test')
+  const base = { session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: '' }
+  const state = (status: string) => $.session.state({ status } as never)
+  await state('busy')
+  await $.classic.Notification({ ...base, message: 'x', notification_type: 'permission_prompt' })
+  await state('waiting')
+  await state('busy')
+  await state('busy')
+  await $.classic.Notification({ ...base, message: 'x', notification_type: 'permission_prompt' })
+  await $.classic.Interrupt({ ...base, source: 'user', reason: 'permission_denied' } as never)
+  await state('busy')
+  await settle()
+  expect(sent.map(x => x.body?.event)).toEqual(['permission', 'prompt', 'permission', 'stop'])
+})
+
+test('only a resumed session tells how long ago its last reply ended', async ($, on) => {
+  const { sent } = engine(on, 'rld_test')
+  const base = { session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: '', seconds_since_last_response: 540.4 }
+  for (const source of ['startup', 'fork', 'resume']) await $.classic.SessionStart({ ...base, source } as never)
+  await $.classic.SessionStart({ ...base, source: 'resume', seconds_since_last_response: undefined } as never)
+  await settle()
+  expect(sent.map(x => x.body?.rested)).toEqual([undefined, undefined, 540, undefined])
+})
+
+test('a deleted task is reported as deleted', async ($, on) => {
+  const { sent } = engine(on, 'rld_test')
+  const base = { session_id: 's-1', cwd: 'Z:\\w\\p', transcript_path: '' }
+  await $.classic.PostToolUse({ ...base, tool_name: 'TaskUpdate', tool_use_id: 'u', tool_input: { taskId: '4', status: 'deleted' }, tool_response: {} })
+  await settle()
+  expect(sent.map(x => x.body?.task)).toEqual([{ id: '4', status: 'deleted' }])
 })

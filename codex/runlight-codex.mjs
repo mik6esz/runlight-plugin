@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 const SERVER = process.env.RUNLIGHT_SERVER || "https://runlight.vercel.app"; // the override is for tests
 const TIMEOUT_MS = 4000;
 /** This script's version: sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = "1.0.2";
+const VERSION = "1.0.3";
 const NEWEST_URL = process.env.RUNLIGHT_UPDATE_URL || "https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/codex/runlight-codex.mjs"; // the override is for tests
 const HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
 const TOKEN_FILE = join(HOME, "runlight.json");
@@ -65,7 +65,7 @@ function threadName(id) {
 const sessionIdOf = (id) => String(id).replace(/[^A-Za-z0-9-]/g, "-").slice(0, 64);
 const cut = (text, max) => String(text).trim().slice(0, max);
 
-/** Codex's hook event → the Runlight events it means (none for the others). */
+/** Codex's hook event → the Runlight event it means, in a list (empty for the others). */
 function eventsFor(input) {
   const sessionId = sessionIdOf(input.session_id ?? "");
   if (!sessionId) return [];
@@ -84,13 +84,11 @@ function eventsFor(input) {
       if (input.tool_name !== "update_plan") return [];
       const plan = Array.isArray(input.tool_input?.plan) ? input.tool_input.plan.slice(0, 50) : [];
       const statuses = new Set(["pending", "in_progress", "completed"]);
-      return plan
+      // The whole plan in one event: it replaces the list, so a plan made shorter leaves no old steps.
+      const tasks = plan
         .filter((item) => typeof item?.step === "string" && item.step.trim())
-        .map((item, i) => ({
-          ...base,
-          event: "task",
-          task: { id: `p${i}`, subject: cut(item.step, 200), status: statuses.has(item.status) ? item.status : "pending" },
-        }));
+        .map((item, i) => ({ id: `p${i}`, subject: cut(item.step, 200), status: statuses.has(item.status) ? item.status : "pending" }));
+      return [{ ...base, event: "plan", tasks }];
     }
     case "Stop": {
       const reply = typeof input.last_assistant_message === "string" ? input.last_assistant_message.trim() : "";
@@ -114,12 +112,8 @@ async function hook() {
   if (input.hook_event_name === "Stop") process.stdout.write("{}\n");
   const token = readToken();
   if (!token) return;
-  // One after another, in order: a plan's steps, then nothing else; a failure drops the rest (the next event mends it).
   for (const event of eventsFor(input)) {
-    try {
-      const response = await post("/api/events", event, token);
-      if (!response.ok) break;
-    } catch { break; }
+    try { await post("/api/events", event, token); } catch { /* the next event mends it */ }
   }
 }
 
@@ -156,11 +150,13 @@ const handler = ({ name, timeout = 5 }) =>
 
 function readHooks() {
   if (!existsSync(HOOKS_FILE)) return { hooks: {} };
-  const parsed = JSON.parse(readFileSync(HOOKS_FILE, "utf8"));
+  let parsed;
+  try { parsed = JSON.parse(readFileSync(HOOKS_FILE, "utf8")); } catch { return undefined; }
   return { ...parsed, hooks: parsed.hooks ?? {} };
 }
 const ours = (group) => (group.hooks ?? []).some((h) => typeof h.command === "string" && h.command.includes(MARK));
 const installed = () => { try { return Object.values(readHooks().hooks).some((groups) => groups.some(ours)); } catch { return false; } };
+const brokenHooks = () => fail(`${HOOKS_FILE} is not valid JSON: correct it and run this again. Nothing was changed.`);
 
 function writeHooks(config) {
   mkdirSync(dirname(HOOKS_FILE), { recursive: true });
@@ -170,6 +166,7 @@ function writeHooks(config) {
 
 function install() {
   const config = readHooks();
+  if (!config) return brokenHooks();
   for (const [event, spec] of Object.entries(EVENTS)) {
     const groups = (config.hooks[event] ?? []).filter((g) => !ours(g));
     groups.push({ ...(spec.matcher ? { matcher: spec.matcher } : {}), hooks: [handler(spec)] });
@@ -183,6 +180,7 @@ function install() {
 function uninstall() {
   if (!existsSync(HOOKS_FILE)) return console.log("No hooks.json: nothing to take out.");
   const config = readHooks();
+  if (!config) return brokenHooks();
   for (const event of Object.keys(config.hooks)) {
     config.hooks[event] = config.hooks[event].filter((g) => !ours(g));
     if (!config.hooks[event].length) delete config.hooks[event];
