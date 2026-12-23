@@ -39,7 +39,7 @@ Then restart Codex, type `/hooks` and press **t** on its first screen: that trus
 
 ## What leaves your computer
 
-Only this: a random session id, the session's state, its title, the name of its folder, its tasks' titles and states, whether a reply ends with a question mark (yes or no), and every 10 minutes a sign that the session is open; when an earlier session is opened again, how long ago its last reply ended; when pairing, the computer's name; at pairing and at each session's start, the tool (Claude Code or Codex) and the plugin's or script's version. The Codex script sends the same (the session's title is its name in Codex, read from Codex's own session index), without the sign every 10 minutes (Codex runs hooks only on events). Never your prompts, code, files, tool inputs or outputs, or the replies of Claude Code or Codex. The code in `reporter/hooks/register.ts` (and in `codex/runlight-codex.mjs` for Codex) builds every report, and `reporter/tests/report.test.ts` checks that nothing else is sent. The server deletes a session 24 hours after its last event.
+Only this: a random session id, the session's state, its title, the name of its folder, its tasks' titles and states, whether a reply ends with a question mark (yes or no), and, every 10 minutes or less often, one sign for the whole computer with the ids of its open sessions; when an earlier session is opened again, how long ago its last reply ended; when pairing, the computer's name; at pairing and at each session's start, the tool (Claude Code or Codex) and the plugin's or script's version. The Codex script sends the same (the session's title is its name in Codex, read from Codex's own session index), without that sign (Codex runs hooks only on events). Never your prompts, code, files, tool inputs or outputs, or the replies of Claude Code or Codex. The code in `reporter/hooks/register.ts` (and in `codex/runlight-codex.mjs` for Codex) builds every report, and `reporter/tests/report.test.ts` checks that nothing else is sent. The server deletes a session 24 hours after its last event.
 
 ## Requirements
 
@@ -47,7 +47,7 @@ Claude Code 2.1.345 or later (the desktop app or the CLI, not cloud sessions), o
 
 ## Updates
 
-Claude Code updates the plugin when it refreshes the marketplace; to update by hand: `/plugin marketplace update runlight`, then `/reload-plugins` in the sessions already open. For Codex: `node runlight-codex.mjs update` in your home folder.
+Claude Code does not update this plugin by itself, unless you turn auto-update on for the marketplace `runlight` (`/plugin`, tab **Marketplaces**). The Runlight app tells you when a computer's plugin is out of date. To update it: `/plugin marketplace update runlight`, then `/reload-plugins` in the sessions already open. For Codex: `node runlight-codex.mjs update` in your home folder.
 
 ## Availability
 
