@@ -6,29 +6,34 @@
 //
 //   node runlight-codex.mjs pair CODE [NAME]   pair this computer's Codex with the Runlight app (the code from Pair)
 //   node runlight-codex.mjs install            add the hooks to Codex's hooks.json (then in Codex: /hooks, t)
-//   node runlight-codex.mjs uninstall          take them out again
+//   node runlight-codex.mjs plan               turn on Codex's plan tool in its config.toml, so its steps can be shown
+//   node runlight-codex.mjs uninstall          take the hooks out again
 //   node runlight-codex.mjs status             paired or not, hooks installed or not, the version
 //   node runlight-codex.mjs update             replace this script with the newest one from the Runlight repository
 //   node runlight-codex.mjs hook               what the hooks run (reads Codex's hook event on stdin)
+//   node runlight-codex.mjs watch              what the background hook runs while a turn lasts
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SERVER = process.env.RUNLIGHT_SERVER || "https://runlight.michalszustak.pl"; // the override is for tests
-const TIMEOUT_MS = 4000;
+const TIMEOUT_MS = 3000; // with the wait in markTurn still within a hook's 5 s
 /** This script's version: sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = "1.0.4";
+const VERSION = "1.0.5";
 const NEWEST_URL = process.env.RUNLIGHT_UPDATE_URL || "https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/codex/runlight-codex.mjs"; // the override is for tests
 const HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
 const TOKEN_FILE = join(HOME, "runlight.json");
 const HOOKS_FILE = join(HOME, "hooks.json");
+const CONFIG_FILE = join(HOME, "config.toml");
 /** Codex's thread names: one JSON line per naming ({ id, thread_name, updated_at }), the newest line winning. */
 const INDEX_FILE = join(HOME, "session_index.jsonl");
 const INDEX_TAIL_BYTES = 256 * 1024;
 const SCRIPT = resolve(fileURLToPath(import.meta.url));
 const MARK = "runlight-codex.mjs";
+/** One small file for each running turn (its id and what its hooks saw, no content), shared by the hooks and the watcher. */
+const TURNS = join(tmpdir(), "runlight-codex");
 
 const readToken = () => {
   try { return JSON.parse(readFileSync(TOKEN_FILE, "utf8")).deviceToken; } catch { return undefined; }
@@ -64,14 +69,24 @@ function threadName(id) {
 // The server takes session ids of letters, digits and dashes, at most 64.
 const sessionIdOf = (id) => String(id).replace(/[^A-Za-z0-9-]/g, "-").slice(0, 64);
 const cut = (text, max) => String(text).trim().slice(0, max);
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const sizeOf = (file) => { try { return statSync(file).size; } catch { return undefined; } };
+
+/** What every event of a session carries: its id, its name in Codex, its folder's name. */
+function baseOf(input) {
+  const project = input.cwd ? cut(basename(input.cwd), 100) || undefined : undefined;
+  const title = threadName(String(input.session_id));
+  return { sessionId: sessionIdOf(input.session_id), ...(title ? { title } : {}), ...(project ? { project } : {}) };
+}
 
 /** Codex's hook event → the Runlight event it means, in a list (empty for the others). */
 function eventsFor(input) {
   const sessionId = sessionIdOf(input.session_id ?? "");
   if (!sessionId) return [];
-  const project = input.cwd ? cut(basename(input.cwd), 100) || undefined : undefined;
-  const title = input.hook_event_name === "SessionEnd" ? undefined : threadName(String(input.session_id));
-  const base = { sessionId, ...(title ? { title } : {}), ...(project ? { project } : {}) };
+  // A subagent's hooks name the session it works for: only its wait for the user is the session's own.
+  if (input.agent_id && input.hook_event_name !== "PermissionRequest") return [];
+  if (input.hook_event_name === "SessionEnd") return [{ sessionId, event: "end" }];
+  const base = baseOf(input);
   switch (input.hook_event_name) {
     case "SessionStart":
       // A compaction restarts nothing the user sees.
@@ -91,30 +106,192 @@ function eventsFor(input) {
       return [{ ...base, event: "plan", tasks }];
     }
     case "Stop": {
-      const reply = typeof input.last_assistant_message === "string" ? input.last_assistant_message.trim() : "";
+      const reply = typeof input.last_assistant_message === "string" ? input.last_assistant_message.replace(/[*_`>\s]+$/, "") : ""; // markdown marks aside
       return [{ ...base, event: "stop", ...(reply.endsWith("?") ? { asks: true } : {}) }];
     }
     case "Interrupt":
       return [{ ...base, event: "stop" }];
-    case "SessionEnd":
-      return [{ sessionId, event: "end" }];
     default:
       return [];
   }
 }
 
-async function hook() {
+async function readInput() {
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
-  let input = {};
-  try { input = JSON.parse(raw); } catch { /* nothing to report */ }
+  try { return JSON.parse(raw); } catch { return {}; } // nothing to report
+}
+
+async function hook() {
+  const input = await readInput();
   // Stop wants JSON on stdout when it exits 0; the other hooks would add any text to the model's context.
   if (input.hook_event_name === "Stop") process.stdout.write("{}\n");
   const token = readToken();
   if (!token) return;
-  for (const event of eventsFor(input)) {
-    try { await post("/api/events", event, token); } catch { /* the next event mends it */ }
+  await noteTurn(input);
+  for (const event of eventsFor(input)) await send(event, token);
+}
+
+async function send(event, token) {
+  try { await post("/api/events", event, token); } catch { /* the next event mends it */ }
+}
+
+// A turn's file, under the session's id or the subagent's. Each hook that reports marks it anew (`mark`), so the watcher
+// knows whether what it saw still holds.
+const turnFile = (id) => join(TURNS, `${id}.json`);
+const sendingFile = (id) => join(TURNS, `${id}.sending`);
+const watchFile = (id, turn) => join(TURNS, `${id}.${sessionIdOf(turn)}.watch`);
+const readTurn = (id) => {
+  try { return JSON.parse(readFileSync(turnFile(id), "utf8")); } catch { return undefined; }
+};
+/** Marks what a hook saw, then lets a report of the watcher's already on its way go first. */
+async function markTurn(id, changes) {
+  try {
+    mkdirSync(TURNS, { recursive: true });
+    // Whole or not at all: hooks run side by side, and the watcher reads.
+    const draft = `${turnFile(id)}.${process.pid}`;
+    writeFileSync(draft, JSON.stringify({ ...readTurn(id), ...changes, mark: `${Date.now()} ${process.pid}` }));
+    for (let tries = 1; ; tries++) {
+      // Windows refuses while another process has the old one open, which it has for a moment.
+      try { renameSync(draft, turnFile(id)); break; } catch (error) { if (tries === 40) { rmSync(draft, { force: true }); throw error; } }
+      await sleep(25);
+    }
+    for (const by = Date.now() + 1500; existsSync(sendingFile(id)) && Date.now() < by; ) await sleep(50);
+    rmSync(sendingFile(id), { force: true });
+  } catch { /* no place for it: the hooks tell what they can */ }
+}
+
+const turnIdOf = (input) => sessionIdOf(input.agent_id ?? input.session_id ?? "");
+/** Keeps the turn's file as the hook event wants it. */
+async function noteTurn(input) {
+  const id = turnIdOf(input);
+  if (!id) return;
+  const file = input.transcript_path;
+  switch (input.hook_event_name) {
+    case "UserPromptSubmit": {
+      const turn = String(input.turn_id ?? "");
+      const from = sizeOf(file);
+      if (!turn || from === undefined) return; // no session file: the hooks tell what they can
+      const running = readTurn(id);
+      if (running?.turn === turn && !running.ended) return markTurn(id, {}); // one more prompt in the middle of the turn
+      return markTurn(id, { turn, from, ended: false, asked: null });
+    }
+    case "PermissionRequest":
+      return readTurn(id) && markTurn(id, { asked: sizeOf(file) ?? null });
+    case "PostToolUse":
+      return readTurn(id) && markTurn(id, {});
+    case "Stop":
+    case "Interrupt":
+      return readTurn(id) && markTurn(id, { ended: true });
+    case "SessionEnd": { // Codex stops the watcher with the session, so its files are cleared here
+      const { turn } = readTurn(id) ?? {};
+      if (!turn) return;
+      await markTurn(id, { ended: true });
+      for (const left of [turnFile(id), watchFile(id, turn)]) rmSync(left, { force: true });
+    }
   }
+}
+
+// What Codex's hooks do not tell: that a turn ended by an error, that a permitted command is done, a question in the
+// middle of a turn. Its session file shows all three, so a hook that Codex runs in the background (`async`, from 0.150
+// on; older versions leave it out) reads what is added to that file until the turn ends. A process the hook left behind
+// would not do: on Windows it inherits the hook's output, for whose end Codex waits. Codex does not promise the file's
+// format: where it changes, only these are lost.
+const LOOK_MS = 500;
+const ANSWERED_AFTER_MS = 600; // a refusal that stops the turn calls Interrupt within that time
+const ENDED_AFTER_MS = 2000; // the turn's own hook, if one comes, comes first and knows more
+const WATCH_AT_MOST_S = 12 * 60 * 60;
+const QUESTION_TOOL = "request_user_input";
+
+/** Reads the lines added to a file since the last call: [{ at, entry }], `at` the byte each begins at. */
+function follow(file, from) {
+  let at = from, rest = Buffer.alloc(0);
+  return () => {
+    const size = sizeOf(file) ?? 0;
+    if (size <= at + rest.length) return [];
+    let fd;
+    try {
+      fd = openSync(file, "r");
+      const added = Buffer.alloc(size - at - rest.length);
+      const read = readSync(fd, added, 0, added.length, at + rest.length);
+      rest = Buffer.concat([rest, added.subarray(0, read)]);
+    } catch { return []; } finally { if (fd !== undefined) closeSync(fd); }
+    const lines = [];
+    for (let end; (end = rest.indexOf(10)) >= 0; rest = rest.subarray(end + 1)) {
+      try { lines.push({ at, entry: JSON.parse(rest.subarray(0, end).toString("utf8")) }); } catch { /* not a line of ours */ }
+      at += end + 1;
+    }
+    return lines;
+  };
+}
+
+async function watch() {
+  const input = await readInput();
+  const token = readToken();
+  const id = turnIdOf(input);
+  const turn = String(input.turn_id ?? "");
+  if (!token || !id || !turn) return;
+  try {
+    mkdirSync(TURNS, { recursive: true });
+    closeSync(openSync(watchFile(id, turn), "wx"));
+  } catch { return; } // a second prompt in the same turn, which has its watcher
+  try { await watchTurn(input, id, turn, token); } finally { rmSync(watchFile(id, turn), { force: true }); }
+}
+
+async function watchTurn(input, id, turn, token) {
+  const own = !input.agent_id;
+  const started = Date.now();
+  let added;
+  const calls = new Map(); // the turn's tool calls: { name, opened, closed }, bytes of the file
+  let asking = false, answered = null, answeredSince, endedSince, lost = 0;
+
+  /** Reports what was seen unless a hook has told something newer since; whether it did. */
+  const tell = async (event, seen) => {
+    try { writeFileSync(sendingFile(id), ""); } catch { return false; }
+    const holds = readTurn(id)?.mark === seen;
+    if (holds) await send({ ...baseOf(input), event }, token);
+    rmSync(sendingFile(id), { force: true });
+    return holds;
+  };
+  // A subagent may outlive the turn that started it: then its session is not at work.
+  const atWork = () => (own || readTurn(sessionIdOf(input.session_id))?.ended === false ? "prompt" : "stop");
+  /** Whether what waited when the permission was asked has ended: the call itself and any made along with it. */
+  const permissionOver = (asked) => {
+    const since = [...calls.values()].filter((c) => c.closed === undefined || c.closed >= asked);
+    const waited = since.filter((c) => c.opened < asked);
+    return waited.length ? waited.every((c) => c.closed !== undefined) : since.some((c) => c.closed !== undefined);
+  };
+
+  while (Date.now() - started < (WATCH_AT_MOST_S - 60) * 1000) {
+    await sleep(LOOK_MS);
+    const now = Date.now();
+    const mine = readTurn(id);
+    if (mine?.turn !== turn) { if (++lost > 10) return; continue; } // not noted yet, or the next turn's by now
+    lost = 0;
+    added ??= follow(input.transcript_path, mine.from);
+    for (const { at, entry } of added()) {
+      const { type = "", call_id: call, name, turn_id: of } = entry?.payload ?? {};
+      if (call && /_call$/.test(type)) calls.set(call, { name, opened: at });
+      else if (call && /_output$/.test(type) && calls.has(call)) calls.get(call).closed = at;
+      else if (of === turn && (type === "task_complete" || type === "turn_aborted")) endedSince = now;
+    }
+    if (mine.ended) break;
+    const permission = Number.isInteger(mine.asked) && mine.asked !== answered;
+    if (endedSince) {
+      if (own && now - endedSince < ENDED_AFTER_MS) continue;
+      // A subagent's end says nothing of the session's, but ends what the subagent waited for.
+      if ((own || permission || asking) && !(await tell(own ? "stop" : atWork(), mine.mark))) continue;
+      break;
+    }
+    const asks = [...calls.values()].some((c) => c.name === QUESTION_TOOL && c.closed === undefined);
+    if (asks !== asking) {
+      if (await tell(asks ? "question" : atWork(), mine.mark)) asking = asks;
+    } else if (permission && permissionOver(mine.asked)) {
+      answeredSince ??= now;
+      if (now - answeredSince >= ANSWERED_AFTER_MS && (await tell(atWork(), mine.mark))) { answered = mine.asked; answeredSince = undefined; }
+    }
+  }
+  if (readTurn(id)?.turn === turn) rmSync(turnFile(id), { force: true });
 }
 
 async function pair(code, name) {
@@ -134,19 +311,21 @@ async function pair(code, name) {
   if (!installed()) console.log("Next: node runlight-codex.mjs install, then in Codex type /hooks and press t to trust them.");
 }
 
-// The hooks this script needs, each running it once per event, in order (no async: events must not overtake each other).
+// The hooks this script needs, each running it once per event, in order (events must not overtake each other).
 // The status message is also the hook's name in Codex's /hooks list; SessionEnd and Interrupt allow at most 3 seconds.
-const EVENTS = {
-  SessionStart: { matcher: "startup|resume|clear|fork", name: "session start" },
-  UserPromptSubmit: { name: "prompt" },
-  PermissionRequest: { name: "permission request" },
-  PostToolUse: { matcher: "^update_plan$", name: "plan update" },
-  Stop: { name: "turn end" },
-  Interrupt: { name: "interrupt", timeout: 3 },
-  SessionEnd: { name: "session end", timeout: 3 },
-};
-const handler = ({ name, timeout = 5 }) =>
-  ({ type: "command", command: `node "${SCRIPT}" hook`, timeout, statusMessage: `Runlight: ${name}` });
+// The background one only watches, and its reports keep to the hooks' order by the turn's file.
+const HOOKS = [
+  ["SessionStart", { matcher: "startup|resume|clear|fork", name: "session start" }],
+  ["UserPromptSubmit", { name: "prompt" }],
+  ["UserPromptSubmit", { name: "turn watch", run: "watch", timeout: WATCH_AT_MOST_S, async: true }],
+  ["PermissionRequest", { name: "permission request" }],
+  ["PostToolUse", { matcher: "^update_plan$", name: "plan update" }],
+  ["Stop", { name: "turn end" }],
+  ["Interrupt", { name: "interrupt", timeout: 3 }],
+  ["SessionEnd", { name: "session end", timeout: 3 }],
+];
+const handler = ({ name, run = "hook", timeout = 5, async: inBackground }) =>
+  ({ type: "command", command: `node "${SCRIPT}" ${run}`, timeout, ...(inBackground ? { async: true } : {}), statusMessage: `Runlight: ${name}` });
 
 function readHooks() {
   if (!existsSync(HOOKS_FILE)) return { hooks: {} };
@@ -167,14 +346,25 @@ function writeHooks(config) {
 function install() {
   const config = readHooks();
   if (!config) return brokenHooks();
-  for (const [event, spec] of Object.entries(EVENTS)) {
-    const groups = (config.hooks[event] ?? []).filter((g) => !ours(g));
-    groups.push({ ...(spec.matcher ? { matcher: spec.matcher } : {}), hooks: [handler(spec)] });
-    config.hooks[event] = groups;
-  }
+  for (const event of Object.keys(config.hooks)) config.hooks[event] = config.hooks[event].filter((g) => !ours(g));
+  for (const [event, spec] of HOOKS) (config.hooks[event] ??= []).push({ ...(spec.matcher ? { matcher: spec.matcher } : {}), hooks: [handler(spec)] });
   writeHooks(config);
   console.log(`Hooks added to ${HOOKS_FILE} (the old file kept as hooks.json.bak).`);
-  console.log("Open Codex, type /hooks and press t on its first screen to trust all of Runlight's hooks, then start a session." + (readToken() ? "" : " Pair first: node runlight-codex.mjs pair CODE."));
+  console.log("Open Codex, type /hooks and press t on its first screen to trust all of Runlight's hooks (in the Codex app: Settings > Hooks), then start a session." + (readToken() ? "" : " Pair first: node runlight-codex.mjs pair CODE."));
+  if (!planNamed()) console.log("To see the steps of Codex's plan in Runlight too, run: node runlight-codex.mjs plan");
+}
+
+// Codex gives its model the plan tool only when config.toml asks for it (since a version between 0.150 and 0.155).
+const PLAN_ON = "[tools.update_plan]\nenabled = true\n";
+const readConfig = () => (existsSync(CONFIG_FILE) ? readFileSync(CONFIG_FILE, "utf8") : "");
+const planNamed = () => /^[^#\n]*\bupdate_plan\b/m.test(readConfig());
+function plan() {
+  // A table at the end of the file changes nothing above it; where the file has one of its own, that is the user's to edit.
+  const config = readConfig();
+  if (planNamed() || /^\s*tools\s*=/m.test(config)) return console.log(`${CONFIG_FILE} has settings of its own for this. Nothing was changed; the plan is on when it has:\n${PLAN_ON}`);
+  mkdirSync(HOME, { recursive: true });
+  appendFileSync(CONFIG_FILE, `${!config || config.endsWith("\n") ? "" : "\n"}${config ? "\n" : ""}${PLAN_ON}`);
+  console.log(`Codex's plan tool turned on in ${CONFIG_FILE}. It works from the next session on; Runlight shows the steps whenever Codex makes a plan.`);
 }
 
 function uninstall() {
@@ -228,6 +418,6 @@ function fail(message) {
 }
 
 const [command, ...args] = process.argv.slice(2);
-const commands = { hook, pair: () => pair(args[0], args.slice(1).join(" ")), install, uninstall, status, update };
+const commands = { hook, watch, plan, pair: () => pair(args[0], args.slice(1).join(" ")), install, uninstall, status, update };
 if (commands[command]) await commands[command]();
 else console.log(readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l.startsWith("//   ")).map((l) => l.slice(5)).join("\n"));

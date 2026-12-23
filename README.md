@@ -29,7 +29,11 @@ node -e "fetch('https://runlight.michalszustak.pl/codex.mjs').then(r=>r.text()).
 node runlight-codex.mjs install
 ```
 
-Then restart Codex, type `/hooks` and press **t** on its first screen: that trusts all seven of Runlight's hooks (each named "Runlight: …") at once. In the Runlight app tap **Pair a computer** and type the command it shows, `node runlight-codex.mjs pair CODE`, in the same terminal. `node runlight-codex.mjs status` tells whether it is paired and installed, `update` replaces the script with the newest one, `uninstall` takes its hooks out of Codex's `hooks.json`.
+Then restart Codex, type `/hooks` and press **t** on its first screen: that trusts all eight of Runlight's hooks (each named "Runlight: …") at once; in the Codex app, trust them in **Settings > Hooks**. In the Runlight app tap **Pair a computer** and type the command it shows, `node runlight-codex.mjs pair CODE`, in the same terminal.
+
+To see the steps of Codex's plan too, type `node runlight-codex.mjs plan` and restart Codex: it adds `[tools.update_plan] enabled = true` to Codex's `config.toml`, where the plan is off by default.
+
+`node runlight-codex.mjs status` tells whether it is paired and installed, `update` replaces the script with the newest one (then trust the hooks again the same way, in case it brings a new one), `uninstall` takes its hooks out of Codex's `hooks.json`.
 
 ## Commands
 
@@ -39,7 +43,7 @@ Then restart Codex, type `/hooks` and press **t** on its first screen: that trus
 
 ## What leaves your computer
 
-Only this: a random session id, the session's state, its title, the name of its folder, its tasks' titles and states, whether a reply ends with a question mark (yes or no), and, every 10 minutes or less often, one sign for the whole computer with the ids of its open sessions; when an earlier session is opened again, how long ago its last reply ended; when pairing, the computer's name; at pairing and at each session's start, the tool (Claude Code or Codex) and the plugin's or script's version. The Codex script sends the same (the session's title is its name in Codex, read from Codex's own session index), without that sign (Codex runs hooks only on events). Never your prompts, code, files, tool inputs or outputs, or the replies of Claude Code or Codex. The code in `reporter/hooks/register.ts` (and in `codex/runlight-codex.mjs` for Codex) builds every report, and `reporter/tests/report.test.ts` checks that nothing else is sent. The server deletes a session 24 hours after its last event.
+Only this: a random session id, the session's state, its title, the name of its folder, its tasks' titles and states, whether a reply ends with a question mark (yes or no), and, every 10 minutes or less often, one sign for the whole computer with the ids of its open sessions; when an earlier session is opened again, how long ago its last reply ended; when pairing, the computer's name; at pairing and at each session's start, the tool (Claude Code or Codex) and the plugin's or script's version. The Codex script sends the same (the session's title is its name in Codex, read from Codex's own session index; while a turn lasts, one background hook also reads Codex's session file on your computer, only to tell that a command has finished, that Codex asks you something or that the turn has ended), without that sign (Codex runs hooks only on events). Never your prompts, code, files, tool inputs or outputs, or the replies of Claude Code or Codex. The code in `reporter/hooks/register.ts` (and in `codex/runlight-codex.mjs` for Codex) builds every report, and `reporter/tests/report.test.ts` checks that nothing else is sent. The server deletes a session 24 hours after its last event.
 
 ## Requirements
 
@@ -47,7 +51,7 @@ Claude Code 2.1.345 or later (the desktop app or the CLI, not cloud sessions), o
 
 ## Updates
 
-Claude Code does not update this plugin by itself, unless you turn auto-update on for the marketplace `runlight` (`/plugin`, tab **Marketplaces**). The Runlight app tells you when a computer's plugin is out of date. To update it: `/plugin marketplace update runlight`, then `/reload-plugins` in the sessions already open. For Codex: `node runlight-codex.mjs update` in your home folder.
+Claude Code does not update this plugin by itself, unless you turn auto-update on for the marketplace `runlight` (`/plugin`, tab **Marketplaces**). The Runlight app tells you when a computer's plugin is out of date. To update it: `/plugin marketplace update runlight`, then `/reload-plugins` in the sessions already open. For Codex: `node runlight-codex.mjs update` in your home folder, then trust the hooks again as above, in case it brings a new one.
 
 ## Availability
 
