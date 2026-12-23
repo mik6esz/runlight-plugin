@@ -1,6 +1,6 @@
-# Runlight for Claude Code and Codex
+# Runlight for Claude Code, Codex and Antigravity
 
-The Claude Code plugin and the Codex script for **Runlight**, the Android app that shows how your Claude Code and Codex sessions are doing: which one is working, which one has a question or needs your permission, which one is waiting for you, for how long, and how far a Codex plan is. In a notification (a Live Update on Android 16+), in a bubble over other apps, in a quick settings tile and in a home screen widget.
+The Claude Code plugin and the scripts for Codex and Antigravity for **Runlight**, the Android app that shows how your Claude Code, Codex and Antigravity sessions are doing: which one is working, which one has a question or needs your permission, which one is waiting for you, for how long, and how far a Codex plan is. In a notification (a Live Update on Android 16+), in a bubble over other apps, in a quick settings tile and in a home screen widget.
 
 ## Install
 
@@ -35,6 +35,19 @@ To see the steps of Codex's plan too, type `node runlight-codex.mjs plan` and re
 
 `node runlight-codex.mjs status` tells whether it is paired and installed, `update` replaces the script with the newest one (then trust the hooks again the same way, in case it brings a new one), `uninstall` takes its hooks out of Codex's `hooks.json`.
 
+## Antigravity
+
+Antigravity reports through its hooks and one Node script, `antigravity/runlight-antigravity.mjs` (it needs Node.js 22.13 or later). On your computer, in a terminal in your home folder, type these two commands (the script stays in that folder: the hooks run it from there):
+
+```
+node -e "fetch('https://runlight.michalszustak.pl/antigravity.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('runlight-antigravity.mjs',t))"
+node runlight-antigravity.mjs install
+```
+
+In the Runlight app tap **Pair a computer** and type the command it shows, `node runlight-antigravity.mjs pair CODE`, in the same terminal, then start a new conversation in Antigravity. Its hooks need no approval.
+
+`node runlight-antigravity.mjs status` tells whether it is paired and installed, `update` replaces the script with the newest one, `uninstall` takes its hooks out of Antigravity's `hooks.json`.
+
 ## Commands
 
 - `/runlight-pair CODE [name]` pairs this computer with a phone; on its own it tells whether the computer is paired.
@@ -43,15 +56,15 @@ To see the steps of Codex's plan too, type `node runlight-codex.mjs plan` and re
 
 ## What leaves your computer
 
-Only this: a random session id, the session's state, its title, the name of its folder, its tasks' titles and states, whether a reply ends with a question mark (yes or no), and, every 10 minutes or less often, one sign for the whole computer with the ids of its open sessions; when an earlier session is opened again, how long ago its last reply ended; when pairing, the computer's name; at pairing and at each session's start, the tool (Claude Code or Codex) and the plugin's or script's version. The Codex script sends the same (the session's title is its name in Codex, read from Codex's own session index; while a turn lasts, one background hook also reads Codex's session file on your computer, only to tell that a command has finished, that Codex asks you something or that the turn has ended), without that sign (Codex runs hooks only on events). Never your prompts, code, files, tool inputs or outputs, or the replies of Claude Code or Codex. The code in `reporter/hooks/register.ts` (and in `codex/runlight-codex.mjs` for Codex) builds every report, and `reporter/tests/report.test.ts` checks that nothing else is sent. The server deletes a session 24 hours after its last event.
+Only this: a random session id, the session's state, its title, the name of its folder, its tasks' titles and states, whether a reply ends with a question mark (yes or no), and, every 10 minutes or less often, one sign for the whole computer with the ids of its open sessions; when an earlier session is opened again, how long ago its last reply ended; when pairing, the computer's name; at pairing and at each session's start, the tool (Claude Code, Codex or Antigravity) and the plugin's or script's version. The Codex script sends the same (the session's title is its name in Codex, read from Codex's own session index; while a turn lasts, one background hook also reads Codex's session file on your computer, only to tell that a command has finished, that Codex asks you something or that the turn has ended), without that sign (Codex runs hooks only on events). So does the Antigravity script, without tasks: while a turn lasts, it reads Antigravity's own databases on your computer, only for the session's title and to tell that Antigravity waits for you or that the turn has ended. Never your prompts, code, files, tool inputs or outputs, or the replies of Claude Code or Codex. The code in `reporter/hooks/register.ts` (and in `codex/runlight-codex.mjs` for Codex) builds every report, and `reporter/tests/report.test.ts` checks that nothing else is sent. The server deletes a session 24 hours after its last event.
 
 ## Requirements
 
-Claude Code 2.1.345 or later (the desktop app or the CLI, not cloud sessions), or Codex with Node.js 18 or later, and the Runlight app on an Android phone (8.0 or later).
+Claude Code 2.1.345 or later (the desktop app or the CLI, not cloud sessions), Codex with Node.js 18 or later, or Antigravity with Node.js 22.13 or later, and the Runlight app on an Android phone (8.0 or later).
 
 ## Updates
 
-Claude Code does not update this plugin by itself, unless you turn auto-update on for the marketplace `runlight` (`/plugin`, tab **Marketplaces**). The Runlight app tells you when a computer's plugin is out of date. To update it: `/plugin marketplace update runlight`, then `/reload-plugins` in the sessions already open. For Codex: `node runlight-codex.mjs update` in your home folder, then trust the hooks again as above, in case it brings a new one.
+Claude Code does not update this plugin by itself, unless you turn auto-update on for the marketplace `runlight` (`/plugin`, tab **Marketplaces**). The Runlight app tells you when a computer's plugin is out of date. To update it: `/plugin marketplace update runlight`, then `/reload-plugins` in the sessions already open. For Codex: `node runlight-codex.mjs update` in your home folder, then trust the hooks again as above, in case it brings a new one. For Antigravity: `node runlight-antigravity.mjs update` in the same folder.
 
 ## Availability
 
