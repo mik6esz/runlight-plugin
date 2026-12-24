@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 const SERVER = process.env.RUNLIGHT_SERVER || "https://runlight.michalszustak.pl"; // the override is for tests
 const TIMEOUT_MS = 3000; // with the wait in markTurn still within a hook's 5 s
 /** This script's version: sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = "1.0.5";
+const VERSION = "1.0.6";
 const NEWEST_URL = process.env.RUNLIGHT_UPDATE_URL || "https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/codex/runlight-codex.mjs"; // the override is for tests
 const HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
 const TOKEN_FILE = join(HOME, "runlight.json");
@@ -30,6 +30,7 @@ const CONFIG_FILE = join(HOME, "config.toml");
 /** Codex's thread names: one JSON line per naming ({ id, thread_name, updated_at }), the newest line winning. */
 const INDEX_FILE = join(HOME, "session_index.jsonl");
 const INDEX_TAIL_BYTES = 256 * 1024;
+const TURN_TAIL_BYTES = 64 * 1024 * 1024;
 const SCRIPT = resolve(fileURLToPath(import.meta.url));
 const MARK = "runlight-codex.mjs";
 /** One small file for each running turn (its id and what its hooks saw, no content), shared by the hooks and the watcher. */
@@ -44,26 +45,55 @@ async function post(path, body, token) {
   return fetch(SERVER + path, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(TIMEOUT_MS) });
 }
 
-/** The session's name in Codex, from the end of its session index (an append-only file, so only its tail is read). */
-function threadName(id) {
+/** The JSON lines at a file's end that hold `text`, the newest first; from an append-only file, so at most `most` bytes are read. */
+function* newestLines(file, text, most) {
   let fd;
   try {
-    fd = openSync(INDEX_FILE, "r");
-    const size = fstatSync(fd).size;
-    const length = Math.min(size, INDEX_TAIL_BYTES);
-    const buffer = Buffer.alloc(length);
-    readSync(fd, buffer, 0, length, size - length);
-    const lines = buffer.toString("utf8").split("\n");
-    if (length < size) lines.shift(); // the first line may be cut
-    for (let i = lines.length - 1; i >= 0; i--) {
-      let entry;
-      try { entry = JSON.parse(lines[i]); } catch { continue; }
-      if (entry?.id === id && typeof entry.thread_name === "string" && entry.thread_name.trim()) return cut(entry.thread_name, 200);
+    fd = openSync(file, "r");
+    let at = fstatSync(fd).size, left = most, rest = Buffer.alloc(0);
+    while (at > 0 && left > 0) {
+      const part = Buffer.alloc(Math.min(at, left, 256 * 1024));
+      at -= part.length;
+      left -= part.length;
+      readSync(fd, part, 0, part.length, at);
+      rest = Buffer.concat([part, rest]);
+      const whole = at > 0 ? rest.indexOf(10) + 1 : 0; // what stands before the first line's end goes with the part before it
+      if (at > 0 && !whole) continue;
+      const lines = rest.subarray(whole).toString("utf8").split("\n");
+      rest = rest.subarray(0, whole);
+      for (const line of lines.reverse()) {
+        if (!line.includes(text)) continue;
+        let entry;
+        try { entry = JSON.parse(line); } catch { continue; }
+        if (entry) yield entry;
+      }
     }
-  } catch { /* no index yet: the app shows the folder */ } finally {
+  } catch { /* no such file: the caller goes without */ } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+/** The session's name in Codex, from its session index; none yet: the app shows the folder. */
+function threadName(id) {
+  for (const entry of newestLines(INDEX_FILE, id, INDEX_TAIL_BYTES)) {
+    if (entry.id === id && typeof entry.thread_name === "string" && entry.thread_name.trim()) return cut(entry.thread_name, 200);
+  }
   return undefined;
+}
+
+/**
+ * Whether Codex's automatic reviewer answers this turn's permissions, so nobody is asked (its default from 0.180.0 on).
+ * Codex calls PermissionRequest before it chooses who answers, and the hook does not say; the turn's settings in the
+ * session file do. Without them the wait is reported, as it always was.
+ */
+function reviewedByCodex({ transcript_path: file, turn_id: turn }) {
+  if (!file) return false;
+  for (const { type, payload } of newestLines(file, '"turn_context"', TURN_TAIL_BYTES)) {
+    if (type !== "turn_context" || !payload) continue;
+    const { turn_id: of, approval_policy: policy, approvals_reviewer: reviewer } = payload;
+    return of === turn && (reviewer === "auto_review" || reviewer === "guardian_subagent") && (policy === "on-request" || Boolean(policy?.granular));
+  }
+  return false;
 }
 
 // The server takes session ids of letters, digits and dashes, at most 64.
@@ -128,6 +158,7 @@ async function hook() {
   if (input.hook_event_name === "Stop") process.stdout.write("{}\n");
   const token = readToken();
   if (!token) return;
+  if (input.hook_event_name === "PermissionRequest" && reviewedByCodex(input)) return;
   await noteTurn(input);
   for (const event of eventsFor(input)) await send(event, token);
 }
