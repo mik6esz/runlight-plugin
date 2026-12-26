@@ -5,7 +5,7 @@
 // titles and states, and whether a reply ended with a question mark.
 //
 //   node runlight-codex.mjs pair CODE [NAME]   pair this computer's Codex with the Runlight app (the code from Pair)
-//   node runlight-codex.mjs install            add the hooks to Codex's hooks.json (then in Codex: /hooks, t)
+//   node runlight-codex.mjs install [CODE]     add the hooks to Codex's hooks.json (then in Codex: /hooks, t), and pair with CODE
 //   node runlight-codex.mjs plan               turn on Codex's plan tool in its config.toml, so its steps can be shown
 //   node runlight-codex.mjs uninstall          take the hooks out again
 //   node runlight-codex.mjs status             paired or not, hooks installed or not, the version
@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 const SERVER = process.env.RUNLIGHT_SERVER || "https://runlight.michalszustak.pl"; // the override is for tests
 const TIMEOUT_MS = 3000; // with the wait in markTurn still within a hook's 5 s
 /** This script's version: sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = "1.0.6";
+const VERSION = "1.0.7";
 const NEWEST_URL = process.env.RUNLIGHT_UPDATE_URL || "https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/codex/runlight-codex.mjs"; // the override is for tests
 const HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
 const TOKEN_FILE = join(HOME, "runlight.json");
@@ -374,13 +374,15 @@ function writeHooks(config) {
   writeFileSync(HOOKS_FILE, JSON.stringify(config, null, 2) + "\n");
 }
 
-function install() {
+/** With a code it pairs as well, first, so what it says at the end is what is left to do. A code refused still installs. */
+async function install(code, name) {
   const config = readHooks();
   if (!config) return brokenHooks();
   for (const event of Object.keys(config.hooks)) config.hooks[event] = config.hooks[event].filter((g) => !ours(g));
   for (const [event, spec] of HOOKS) (config.hooks[event] ??= []).push({ ...(spec.matcher ? { matcher: spec.matcher } : {}), hooks: [handler(spec)] });
   writeHooks(config);
   console.log(`Hooks added to ${HOOKS_FILE} (the old file kept as hooks.json.bak).`);
+  if (code) await pair(code, name);
   console.log("Open Codex, type /hooks and press t on its first screen to trust all of Runlight's hooks (in the Codex app: Settings > Hooks), then start a session." + (readToken() ? "" : " Pair first: node runlight-codex.mjs pair CODE."));
   if (!planNamed()) console.log("To see the steps of Codex's plan in Runlight too, run: node runlight-codex.mjs plan");
 }
@@ -449,6 +451,6 @@ function fail(message) {
 }
 
 const [command, ...args] = process.argv.slice(2);
-const commands = { hook, watch, plan, pair: () => pair(args[0], args.slice(1).join(" ")), install, uninstall, status, update };
+const commands = { hook, watch, plan, pair: () => pair(args[0], args.slice(1).join(" ")), install: () => install(args[0], args.slice(1).join(" ")), uninstall, status, update };
 if (commands[command]) await commands[command]();
 else console.log(readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l.startsWith("//   ")).map((l) => l.slice(5)).join("\n"));

@@ -5,7 +5,7 @@
 // name, its state, and whether a reply ended with a question mark.
 //
 //   node runlight-antigravity.mjs pair CODE [NAME]   pair this computer's Antigravity with the Runlight app (the code from Pair)
-//   node runlight-antigravity.mjs install            add the hooks to Antigravity's hooks.json
+//   node runlight-antigravity.mjs install [CODE]     add the hooks to Antigravity's hooks.json, and pair with CODE
 //   node runlight-antigravity.mjs uninstall          take them out again
 //   node runlight-antigravity.mjs status             paired or not, hooks installed or not, the version
 //   node runlight-antigravity.mjs update             replace this script with the newest one from the Runlight repository
@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 const SERVER = process.env.RUNLIGHT_SERVER || "https://runlight.michalszustak.pl"; // the override is for tests
 const TIMEOUT_MS = 3000; // with the wait in markTurn still within a hook's 5 s
 /** This script's version: sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 const NEWEST_URL = process.env.RUNLIGHT_UPDATE_URL || "https://raw.githubusercontent.com/mik6esz/runlight-plugin/main/antigravity/runlight-antigravity.mjs"; // the override is for tests
 const HOME = process.env.RUNLIGHT_GEMINI_DIR || join(homedir(), ".gemini"); // the override is for tests
 const TOKEN_FILE = join(HOME, "runlight.json");
@@ -293,11 +293,13 @@ function writeHooks(config) {
   writeFileSync(HOOKS_FILE, JSON.stringify(config, null, 2) + "\n");
 }
 
-function install() {
+/** With a code it pairs as well, first, so what it says at the end is what is left to do. A code refused still installs. */
+async function install(code, name) {
   const config = readHooks();
   if (!config) return brokenHooks();
   writeHooks({ ...config, [ENTRY]: entry() });
   console.log(`Hooks added to ${HOOKS_FILE} (an old file is kept as hooks.json.bak).`);
+  if (code) await pair(code, name);
   console.log("Start a new conversation in Antigravity (App, CLI or IDE)." + (readToken() ? "" : " Pair first: node runlight-antigravity.mjs pair CODE."));
 }
 
@@ -349,6 +351,6 @@ function fail(message) {
 }
 
 const [command, ...args] = process.argv.slice(2);
-const commands = { hook, watch: () => watch(args[0]), pair: () => pair(args[0], args.slice(1).join(" ")), install, uninstall, status, update };
+const commands = { hook, watch: () => watch(args[0]), pair: () => pair(args[0], args.slice(1).join(" ")), install: () => install(args[0], args.slice(1).join(" ")), uninstall, status, update };
 if (commands[command]) await commands[command]();
 else console.log(readFileSync(SCRIPT, "utf8").split("\n").filter((l) => l.startsWith("//   ")).map((l) => l.slice(5)).join("\n"));

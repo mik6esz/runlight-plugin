@@ -4,14 +4,13 @@ The Claude Code plugin and the scripts for Codex and Antigravity for **Runlight*
 
 ## Install
 
-In Claude Code on your computer:
+In Claude Code in a terminal on your computer:
 
 ```
-/plugin marketplace add mik6esz/runlight-plugin
-/plugin install runlight@runlight
+/plugin install runlight --marketplace mik6esz/runlight-plugin
 ```
 
-Then restart Claude Code, so the sessions already open load the plugin.
+Confirm with **y**, then **Enter**. Sessions already open load the plugin by themselves, and so does the desktop app, which uses the same plugins.
 
 ## Pair with your phone
 
@@ -22,14 +21,14 @@ More phones and computers pair the same way, each with each.
 
 ## Codex
 
-Codex reports through its command hooks and one Node script, `codex/runlight-codex.mjs` (it needs Node.js 18 or later). On your computer, in a terminal in your home folder, type these two commands (the script stays in that folder: the hooks run it from there):
+Codex reports through its command hooks and one Node script, `codex/runlight-codex.mjs` (it needs Node.js 18 or later). On your computer, in a terminal in your home folder, paste the command the Runlight app shows under **Pair a computer**, with **Codex** chosen: it downloads the script, puts its hooks into Codex and pairs the computer (the script stays in that folder: the hooks run it from there). The same in steps, `CODE` being the code from the app:
 
 ```
 node -e "fetch('https://runlight.michalszustak.pl/codex.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('runlight-codex.mjs',t))"
-node runlight-codex.mjs install
+node runlight-codex.mjs install CODE
 ```
 
-Then restart Codex, type `/hooks` and press **t** on its first screen: that trusts all eight of Runlight's hooks (each named "Runlight: …") at once; in the Codex app, trust them in **Settings > Hooks**. In the Runlight app tap **Pair a computer** and type the command it shows, `node runlight-codex.mjs pair CODE`, in the same terminal.
+Then restart Codex, type `/hooks` and press **t** on its first screen: that trusts all eight of Runlight's hooks (each named "Runlight: …") at once; in the Codex app, trust them in **Settings > Hooks**. Another phone pairs with `node runlight-codex.mjs pair CODE` in the same terminal.
 
 To see the steps of Codex's plan too, type `node runlight-codex.mjs plan` and restart Codex: it adds `[tools.update_plan] enabled = true` to Codex's `config.toml`, where the plan is off by default.
 
@@ -37,14 +36,14 @@ To see the steps of Codex's plan too, type `node runlight-codex.mjs plan` and re
 
 ## Antigravity
 
-Antigravity reports through its hooks and one Node script, `antigravity/runlight-antigravity.mjs` (it needs Node.js 22.13 or later). On your computer, in a terminal in your home folder, type these two commands (the script stays in that folder: the hooks run it from there):
+Antigravity reports through its hooks and one Node script, `antigravity/runlight-antigravity.mjs` (it needs Node.js 22.13 or later). On your computer, in a terminal in your home folder, paste the command the Runlight app shows under **Pair a computer**, with **Antigravity** chosen: it downloads the script, puts its hooks into Antigravity and pairs the computer (the script stays in that folder: the hooks run it from there). The same in steps, `CODE` being the code from the app:
 
 ```
 node -e "fetch('https://runlight.michalszustak.pl/antigravity.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('runlight-antigravity.mjs',t))"
-node runlight-antigravity.mjs install
+node runlight-antigravity.mjs install CODE
 ```
 
-In the Runlight app tap **Pair a computer** and type the command it shows, `node runlight-antigravity.mjs pair CODE`, in the same terminal, then start a new conversation in Antigravity. Its hooks need no approval.
+Then start a new conversation in Antigravity. Its hooks need no approval. Another phone pairs with `node runlight-antigravity.mjs pair CODE` in the same terminal.
 
 `node runlight-antigravity.mjs status` tells whether it is paired and installed, `update` replaces the script with the newest one, `uninstall` takes its hooks out of Antigravity's `hooks.json`.
 
