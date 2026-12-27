@@ -10,7 +10,7 @@ In Claude Code in a terminal on your computer:
 /plugin install runlight --marketplace mik6esz/runlight-plugin
 ```
 
-Confirm with **y**, then **Enter**. Sessions already open load the plugin by themselves, and so does the desktop app, which uses the same plugins.
+Confirm with <kbd>Y</kbd>, then <kbd>Enter</kbd>. Sessions already open load the plugin by themselves, and so does the desktop app, which uses the same plugins.
 
 ## Pair with your phone
 
@@ -28,7 +28,7 @@ node -e "fetch('https://runlight.michalszustak.pl/codex.mjs').then(r=>r.text()).
 node runlight-codex.mjs install CODE
 ```
 
-Then restart Codex, type `/hooks` and press **t** on its first screen: that trusts all eight of Runlight's hooks (each named "Runlight: …") at once; in the Codex app, trust them in **Settings > Hooks**. Another phone pairs with `node runlight-codex.mjs pair CODE` in the same terminal.
+Then restart Codex. When it shows **Hooks need review**, choose **Trust all and continue**: without that Codex runs none of Runlight's eight hooks (each named "Runlight: …") and nothing reaches the phone. If it doesn't show that, type `/hooks` and press <kbd>T</kbd> on its first screen; in the Codex app, trust them in **Settings > Hooks**. Another phone pairs with `node runlight-codex.mjs pair CODE` in the same terminal.
 
 To see the steps of Codex's plan too, type `node runlight-codex.mjs plan` and restart Codex: it adds `[tools.update_plan] enabled = true` to Codex's `config.toml`, where the plan is off by default.
 
