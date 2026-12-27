@@ -1,5 +1,6 @@
 {
   "name": "runlight",
+  "description": "The Claude Code plugin of Runlight, the Android app that shows how your sessions are doing",
   "owner": { "name": "MS Creations" },
   "plugins": [
     {
