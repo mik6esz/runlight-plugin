@@ -1,7 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 /** This plugin's version (.claude-plugin/plugin.json): sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = '0.8.1'
+const VERSION = '0.8.2'
 const TOKEN_KEY = 'deviceToken'
 // A server waking up after a quiet spell may miss the first deadline: one more try, given longer.
 const REPORT_TIMEOUT_MS = 5000
@@ -369,9 +369,10 @@ async function phones($: EngineInterface, args: string): Promise<string> {
     }
     const phone = list[Number(which) - 1]
     if (!phone) return which ? `There is no phone ${which}; /runlight-phones lists them.` : 'Say which: /runlight-phones remove NUMBER.'
-    const removed = await $.http.fetch(`https://runlight.michalszustak.pl/api/phones?id=${encodeURIComponent(phone.id)}`, {
+    const removed = await $.http.fetch('https://runlight.michalszustak.pl/api/phones', {
       method: 'DELETE',
-      headers: { authorization: `Bearer ${current}` },
+      headers: { authorization: `Bearer ${current}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: phone.id }),
       timeoutMs: PAIR_TIMEOUT_MS,
     })
     if (!removed.ok) return `Unpairing failed (${removed.status}); try again in a moment.`

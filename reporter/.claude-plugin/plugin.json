@@ -1,9 +1,10 @@
 {
   "name": "runlight",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Reports your Claude Code sessions' progress to the Runlight Android app",
   "author": { "name": "MS Creations", "url": "https://runlight.michalszustak.pl" },
   "homepage": "https://runlight.michalszustak.pl",
   "repository": "https://github.com/mik6esz/runlight-plugin",
+  "privacyPolicyUrl": "https://runlight.michalszustak.pl/privacy",
   "license": "MIT"
 }
