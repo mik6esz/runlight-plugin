@@ -1,8 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-const SERVER = 'https://runlight.michalszustak.pl'
 /** This plugin's version (.claude-plugin/plugin.json): sent at pairing and at each session's start, so the app can tell an old one. */
-const VERSION = '0.8.0'
+const VERSION = '0.8.1'
 const TOKEN_KEY = 'deviceToken'
 // A server waking up after a quiet spell may miss the first deadline: one more try, given longer.
 const REPORT_TIMEOUT_MS = 5000
@@ -61,8 +60,6 @@ const cut = (value: unknown, max: number): string | undefined =>
   typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined
 
 const QUESTION_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
-/** The desktop app's end-of-turn card: with `ask`, a question and its buttons wait on the user once the turn ends. */
-const WRAP_UP_TOOL = 'mcp__ccd_turn__wrap_up'
 
 // This session's turn ends on a wrap-up card that asks (one module per session; a reload forgets it, as it should).
 let turnEndsAsking = false
@@ -165,13 +162,14 @@ async function report($: EngineInterface, body: Report): Promise<void> {
   }
 }
 
+// Every address is written out where it is called: Claude's plugin directory checks there where a mod sends to.
 /** Sends one report, trying once more when the server does not answer; whether the server took it. */
 async function deliver($: EngineInterface, current: string, body: Report | Alive): Promise<boolean> {
   let lost = 'no answer'
   for (const [attempt, timeoutMs] of [REPORT_TIMEOUT_MS, RETRY_TIMEOUT_MS].entries()) {
     if (attempt > 0) await $.clock.sleep(RETRY_AFTER_MS)
     const response = await $.http
-      .fetch(`${SERVER}/api/events`, {
+      .fetch('https://runlight.michalszustak.pl/api/events', {
         method: 'POST',
         headers: { authorization: `Bearer ${current}`, 'content-type': 'application/json' },
         body: JSON.stringify(body),
@@ -313,7 +311,7 @@ async function pair($: EngineInterface, args: string): Promise<string> {
   const current = await deviceToken($)
   if (!code) return current ? 'This computer is paired with Runlight; /runlight-phones lists its phones.' : NOT_PAIRED
   try {
-    const response = await $.http.fetch(`${SERVER}/api/pair/claim`, {
+    const response = await $.http.fetch('https://runlight.michalszustak.pl/api/pair/claim', {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...(current ? { authorization: `Bearer ${current}` } : {}) },
       body: JSON.stringify({ code, name: await computerName($, name), source: 'claude', version: VERSION }),
@@ -353,10 +351,12 @@ async function phones($: EngineInterface, args: string): Promise<string> {
   if (!current) return NOT_PAIRED
   const [verb, which] = args.trim().split(/\s+/)
   if (verb && verb !== 'remove') return 'Use /runlight-phones to list the phones, /runlight-phones remove NUMBER to unpair one.'
-  const call = (method: string, path: string) =>
-    $.http.fetch(`${SERVER}${path}`, { method, headers: { authorization: `Bearer ${current}` }, timeoutMs: PAIR_TIMEOUT_MS })
   try {
-    const listed = await call('GET', '/api/phones')
+    const listed = await $.http.fetch('https://runlight.michalszustak.pl/api/phones', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${current}` },
+      timeoutMs: PAIR_TIMEOUT_MS,
+    })
     if (listed.status === 401) {
       await forget($, current)
       return `This computer is no longer paired. ${NOT_PAIRED}`
@@ -369,7 +369,11 @@ async function phones($: EngineInterface, args: string): Promise<string> {
     }
     const phone = list[Number(which) - 1]
     if (!phone) return which ? `There is no phone ${which}; /runlight-phones lists them.` : 'Say which: /runlight-phones remove NUMBER.'
-    const removed = await call('DELETE', `/api/phones?id=${encodeURIComponent(phone.id)}`)
+    const removed = await $.http.fetch(`https://runlight.michalszustak.pl/api/phones?id=${encodeURIComponent(phone.id)}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${current}` },
+      timeoutMs: PAIR_TIMEOUT_MS,
+    })
     if (!removed.ok) return `Unpairing failed (${removed.status}); try again in a moment.`
     if (list.length > 1) return `Unpaired ${phoneName(phone)}.`
     await forget($, current)
@@ -413,11 +417,15 @@ export const register: Register = on => {
 
   // A question for the user (options to pick) or a plan to approve: the session waits for an answer.
   // PreToolUse's e is the tool call's envelope (tool, tool_use_id, arguments): no session fields, so ask the session.
-  on('classic.PreToolUse', async ($, e, next) => {
-    if (QUESTION_TOOLS.has(e.tool)) await send($, { sessionId: await $.session.id(), event: 'question' })
-    // Only whether the card asks is kept, never the question or the recap.
-    const ask = (e as { ask?: unknown }).ask
-    if (e.tool === WRAP_UP_TOOL && typeof ask === 'string' && ask.trim()) turnEndsAsking = true
+  on('classic.PreToolUse', { tool: ['AskUserQuestion', 'ExitPlanMode'] }, async ($, e, next) => {
+    await send($, { sessionId: await $.session.id(), event: 'question' })
+    return next(e)
+  })
+
+  // The desktop app's end-of-turn card: with `ask`, a question and its buttons wait on the user once the turn ends.
+  // Only whether the card asks is kept, never the question or the recap.
+  on('classic.PreToolUse', { tool: 'mcp__ccd_turn__wrap_up' }, async ($, e, next) => {
+    if (cut(fields(e).ask, 1)) turnEndsAsking = true
     return next(e)
   })
 

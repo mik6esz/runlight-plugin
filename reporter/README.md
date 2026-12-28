@@ -56,6 +56,25 @@ What it reads on your computer: the events Claude Code hands to plugins, the com
 
 The server deletes a session 24 hours after its last event and everything about a computer when you unpair its last phone. No ads, no analytics, no profiling. The whole policy: https://runlight.michalszustak.pl/privacy
 
+## What the code does with what it sees
+
+The plugin only watches. None of its hooks blocks, answers, approves or changes anything: each looks at the event, may send the report listed above, and passes the event on as it came.
+
+| Hook | When it runs | What it does |
+|---|---|---|
+| Permission check (`PreToolUse`), questions and plans only | Claude asks you to pick an answer or to approve a plan | Reports that the session has a question. It decides nothing: the check goes on without it. For every other tool it does not run |
+| Permission check (`PreToolUse`), the desktop app's closing card only | The card shown at the end of a turn | Notes on this computer whether the card asks you something (yes or no). It decides nothing |
+| Session start and end, your prompt sent | As named | Reports the state, with the session's title and folder name. It adds nothing to the session or to its instructions, and never sends the prompt |
+| After a tool call | A question was answered, or a task on the task list changed | Reports the answer as "working again" without its text, and the task's title and state. Every other call it lets pass unread |
+| Notification, session state | A permission prompt opens or is answered | Reports that the session needs your permission, or that it works again; never for what |
+| End of a turn, an interruption, an error | As named | Reports that the session waits for you, or that work it started still runs in the background; never which work. Of the reply it checks only whether the last line ends with a question mark |
+| Commands | You type `/runlight-pair`, `/runlight-phones` or `/runlight-log` | Answers these three commands of its own; it never sees any other |
+
+- **It runs nothing:** no commands, no programs, no tools, no agents, no calls to a model.
+- **The server cannot make it do anything.** From the server's answers it takes only: whether a report was accepted, how often to send the sign of life, the key at pairing and, when you ask for it, the list of your phones.
+- **It contacts one host only,** `runlight.michalszustak.pl`, at three addresses: `/api/events` (the reports), `/api/pair/claim` (pairing) and `/api/phones` (your list of phones, and unpairing one).
+- **It reads the conversation in two places, and sends neither:** the reply's last line, for the question mark, and the session's transcript file, for the title Claude Code wrote into it. Only the title leaves the computer.
+
 All of it is in one readable file, [hooks/register.ts](hooks/register.ts), and [tests/report.test.ts](tests/report.test.ts) checks that nothing else is sent.
 
 ## When something is wrong
